@@ -1,1 +1,1 @@
-profiles = ["ci-default", "cargo-matrix-default", "local-path-dependencies-default", "pages-default"]
+profiles = ["ci-default", "cargo-matrix-default", "pages-default"]
