@@ -91,20 +91,26 @@ export RS_INFRA_SOURCE_REVISION
 RS_INFRA_SOURCE_REVISION=$(git -C "$work/source" rev-parse HEAD)
 
 sync_args=(--project-root "$project_root" --package-root "$work/source/assets/project-bootstrap")
+sync_args+=(--defer-style-analyzer-install)
 case "$mode" in
     dry-run) sync_args+=(--dry-run) ;;
     status) sync_args+=(--status) ;;
     yes) sync_args+=(--yes) ;;
 esac
-"$python_cmd" "$work/source/assets/project-bootstrap/sync.py" "${sync_args[@]}"
+env -u RS_INFRA_SHARED_ROOT -u RS_INFRA_TOOLS_BIN -u RS_INFRA_PROJECT_ROOT -u RS_INFRA_BIN_DIR \
+    RS_INFRA_SOURCE_REVISION="$RS_INFRA_SOURCE_REVISION" RS_INFRA_PROJECT_ROOT="$project_root" \
+    "$python_cmd" "$work/source/assets/project-bootstrap/sync.py" "${sync_args[@]}"
 
 if [[ "$mode" != dry-run && "$mode" != status ]]; then
     command -v cargo >/dev/null 2>&1 || {
         echo "error: Rust and Cargo are required to prepare infrastructure tools" >&2
         exit 2
     }
-    CARGO_TARGET_DIR="$work/build/manager" cargo run --locked \
+    manager_target_dir=${CARGO_TARGET_DIR:-"$work/build/manager"}
+    env -u RS_INFRA_SHARED_ROOT -u RS_INFRA_TOOLS_BIN -u RS_INFRA_PROJECT_ROOT -u RS_INFRA_BIN_DIR \
+        RS_INFRA_SOURCE_REVISION="$RS_INFRA_SOURCE_REVISION" RS_INFRA_PROJECT_ROOT="$project_root" \
+        CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
         --manifest-path "$work/source/Cargo.toml" \
         --package qubit-infra-tools --bin rs-infra-tools -- \
-        prewarm --project "$project_root"
+        prewarm --project "$project_root" --install-style-analyzer
 fi

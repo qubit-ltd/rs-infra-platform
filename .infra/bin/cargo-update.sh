@@ -35,6 +35,14 @@ has_cargo_target() {
     [[ -f "$crate_dir/src/lib.rs" || -f "$crate_dir/src/main.rs" ]]
 }
 
+is_workspace_detachment_error() {
+    local output=$1 error_count
+    error_count=$(printf '%s\n' "$output" | grep -Ec '^error(\[E[0-9]+\])?: ' || true)
+    [[ "$error_count" -eq 1 ]] || return 1
+    printf '%s\n' "$output" | grep -Fxq "error: current package believes it's in a workspace when it's not:" \
+        || printf '%s\n' "$output" | grep -Fxq "error: current package believes it's in a workspace when it's not"
+}
+
 while IFS= read -r -d '' manifest; do
     [[ "$manifest" == "$project_root/Cargo.toml" ]] && continue
     crate_dir=${manifest%/Cargo.toml}
@@ -43,7 +51,17 @@ while IFS= read -r -d '' manifest; do
         continue
     fi
     echo "Updating Cargo dependencies in $crate_dir"
-    cargo update --manifest-path "$manifest"
+    if output=$(CARGO_TERM_COLOR=never cargo update --manifest-path "$manifest" 2>&1); then
+        printf '%s\n' "$output"
+    else
+        status=$?
+        if is_workspace_detachment_error "$output"; then
+            echo "Skipping Cargo manifest outside its workspace: $manifest"
+            continue
+        fi
+        printf '%s\n' "$output" >&2
+        exit "$status"
+    fi
 done < <(
     find "$project_root" \
         -type d \( \
