@@ -20,7 +20,7 @@ else
 fi
 cache_root="$cache_home/rs-infra"
 mkdir -p "$cache_root/sources" "$cache_root/tools" "$cache_root/locks" "$cache_root/build/manager"
-manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git
+manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}
 
 github_repository_path() {
     local source="$1" path
@@ -40,6 +40,11 @@ same_github_repository() {
     expected_path=$(github_repository_path "$1") || return 1
     actual_path=$(github_repository_path "$2") || return 1
     [[ "$expected_path" == "$actual_path" ]]
+}
+
+same_github_repository "$manager_repo" https://github.com/qubit-ltd/rs-infra-tools.git || {
+    echo "error: RS_INFRA_TOOLS_REPOSITORY must identify qubit-ltd/rs-infra-tools using HTTPS or SSH" >&2
+    exit 2
 }
 
 bootstrap_update=false

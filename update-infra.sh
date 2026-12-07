@@ -3,7 +3,11 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=$script_dir
-repository=https://github.com/qubit-ltd/rs-infra-tools.git
+repository=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}
+case "$repository" in
+    https://github.com/qubit-ltd/rs-infra-tools.git|git@github.com:qubit-ltd/rs-infra-tools.git|ssh://git@github.com/qubit-ltd/rs-infra-tools.git) ;;
+    *) echo "error: RS_INFRA_TOOLS_REPOSITORY must identify qubit-ltd/rs-infra-tools using HTTPS or SSH" >&2; exit 2 ;;
+esac
 mode=update
 
 if [[ $# -gt 1 ]]; then
