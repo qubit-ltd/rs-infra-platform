@@ -9,12 +9,12 @@
 //! host.
 
 use std::env;
+use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::fs;
+use std::io;
 use std::io::Read;
 use std::io::Write;
-use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
