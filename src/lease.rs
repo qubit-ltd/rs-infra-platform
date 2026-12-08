@@ -8,7 +8,9 @@
 //! Exclusive leases whose registered filesystem identities survive path
 //! replacement checks.
 
-use std::fs::File;
+mod file_identity;
+mod internal;
+
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
@@ -23,7 +25,6 @@ use anyhow::Result;
 use anyhow::ensure;
 use cap_fs_ext::DirExt;
 use cap_fs_ext::FollowSymlinks;
-use cap_fs_ext::MetadataExt;
 use cap_fs_ext::OpenOptionsFollowExt;
 use cap_std::fs::Dir;
 use cap_std::fs::OpenOptions;
@@ -33,73 +34,40 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+pub(crate) use self::file_identity::FileIdentity;
+use self::internal::Authority;
+use self::internal::LeaseLock;
 use crate::run_store::read_nofollow;
 use crate::run_store::secure_dir;
 
+/// Filename of the immutable store and lock-directory identity record.
 const AUTHORITY: &str = ".rs-infra-platform-lease-authority";
+/// Process-local nonce that makes temporary registration names unique.
 static REGISTRATION_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// Filesystem object identity is read from an open handle rather than a
-/// pathname.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct FileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-impl FileIdentity {
-    /// Returns the stable identity of the opened directory, or its metadata IO
-    /// error.
-    pub(crate) fn directory(directory: &Dir) -> Result<Self> {
-        let metadata = directory.dir_metadata()?;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-
-    fn file(file: &File) -> Result<Self> {
-        let metadata = cap_std::fs::File::from_std(file.try_clone()?).metadata()?;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-}
-
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Authority {
-    store: FileIdentity,
-    locks: FileIdentity,
-}
-
-/// Releases ownership explicitly, including when initialization fails after
-/// locking. Closing the last descriptor is insufficient when a concurrent
-/// Unix fork temporarily retains the same open file description.
-#[derive(Debug)]
-struct LeaseLock {
-    file: File,
-}
-
-impl Drop for LeaseLock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
-}
 
 /// Retains the lock, registration identities, and Windows no-delete directory
 /// guards.
 #[derive(Debug)]
 pub(crate) struct Lease {
+    /// Explicitly unlocks the held file when this lease is dropped.
     lock: LeaseLock,
+    /// Open handle to the protected store directory.
     store: Dir,
+    /// Open handle to the lock directory beneath the store.
     locks: Dir,
+    /// Identity recorded for the authority registration file.
     authority: FileIdentity,
+    /// Identity of the held lock file.
     file_identity: FileIdentity,
+    /// Logical key whose digest selects the lock filename.
     key: String,
+    /// Digest-derived lock filename relative to `locks`.
     file_name: String,
+    /// Absolute store root used to revalidate path identity.
     root: PathBuf,
+    /// Windows handles that prevent inspected directories from being removed.
     _pins: Vec<cap_std::fs::File>,
+    /// Canonical project bound to a retained-artifact reuse lease.
     reuse_project: Option<PathBuf>,
 }
 
@@ -107,6 +75,21 @@ impl Lease {
     /// Acquires an exclusive nonblocking lease with immutable per-key identity
     /// registration. Rejects replaced lock files/directories, unsafe
     /// parents, or another active owner.
+    ///
+    /// # Parameters
+    ///
+    /// * `root` — directory in which the lease store is created or opened.
+    /// * `key` — logical owner key hashed into the lock filename.
+    ///
+    /// # Returns
+    ///
+    /// Returns the held lease after verifying all registered filesystem
+    /// identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store is unsafe, registration is inconsistent,
+    /// or another owner holds the lock.
     pub(crate) fn acquire(root: &Path, key: &str) -> Result<Self> {
         let directory = secure_dir(root, true)?;
         let mut pins = pin_ancestors(root)?;
@@ -165,9 +148,84 @@ impl Lease {
         Ok(lease)
     }
 
-    /// Verifies that all current paths still refer to the held store, locks,
-    /// and lock file. Replacement or registration tampering returns an
-    /// error before a destructive operation.
+    /// Acquires a project/environment/toolchain tuple lock for retained
+    /// artifact reuse. Returns identity, path, and ownership errors from
+    /// `acquire`.
+    ///
+    /// # Parameters
+    ///
+    /// * `root` — directory in which the lease store is created or opened.
+    /// * `project` — project directory canonicalized into the lease key.
+    /// * `environment` — environment identifier included in the lease key.
+    /// * `toolchain` — toolchain identifier included in the lease key.
+    ///
+    /// # Returns
+    ///
+    /// Returns the held lease bound to the canonical project path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if canonicalization or lease acquisition fails.
+    pub(crate) fn for_reuse(root: &Path, project: &Path, environment: &str, toolchain: &str) -> Result<Self> {
+        let project = project.canonicalize().context("resolve reuse project")?;
+        let key = serde_json::to_string(&(&project, environment, toolchain))?;
+        let mut lease = Self::acquire(root, &format!("reuse:{key}"))?;
+        lease.reuse_project = Some(project);
+        Ok(lease)
+    }
+
+    /// Confirms that a held, unchanged lease belongs to this exact run.
+    ///
+    /// # Parameters
+    ///
+    /// * `id` — run identifier expected in this lease's `run:` key.
+    ///
+    /// # Returns
+    ///
+    /// Returns unit when this lease is valid for the requested run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key differs or any registered path was replaced.
+    pub(crate) fn require_run(&self, id: &str) -> Result<()> {
+        ensure!(self.key == format!("run:{id}"), "incorrect run lease key");
+        self.validate()
+    }
+
+    /// Rejects generic, foreign-project, or replaced leases before retained
+    /// input mutation.
+    ///
+    /// # Parameters
+    ///
+    /// * `project` — canonical project path authorized by this reuse lease.
+    ///
+    /// # Returns
+    ///
+    /// Returns unit when this lease is valid for retained reuse by `project`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this lease is not bound to `project` or was
+    /// replaced.
+    pub(crate) fn require_reuse(&self, project: &Path) -> Result<()> {
+        ensure!(
+            self.reuse_project.as_deref() == Some(project),
+            "retained synchronization requires the project/environment/toolchain lease"
+        );
+        self.validate()
+    }
+
+    /// Verifies that current paths still identify the held store, lock
+    /// directory, authority file, and lock file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before destructive work if a path was replaced or a
+    /// registration no longer matches the held filesystem identities.
+    ///
+    /// # Returns
+    ///
+    /// Returns unit when every current path and registration matches the lease.
     pub(crate) fn validate(&self) -> Result<()> {
         let store = secure_dir(&self.root, false)?;
         ensure!(
@@ -199,35 +257,28 @@ impl Lease {
         ensure!(registered == self.file_identity, "lease registration identity mismatch");
         Ok(())
     }
-
-    /// Confirms that a held, unchanged lease belongs to this exact run.
-    pub(crate) fn require_run(&self, id: &str) -> Result<()> {
-        ensure!(self.key == format!("run:{id}"), "incorrect run lease key");
-        self.validate()
-    }
-
-    /// Acquires a project/environment/toolchain tuple lock for retained
-    /// artifact reuse. Returns identity, path, and ownership errors from
-    /// `acquire`.
-    pub(crate) fn for_reuse(root: &Path, project: &Path, environment: &str, toolchain: &str) -> Result<Self> {
-        let project = project.canonicalize().context("resolve reuse project")?;
-        let key = serde_json::to_string(&(&project, environment, toolchain))?;
-        let mut lease = Self::acquire(root, &format!("reuse:{key}"))?;
-        lease.reuse_project = Some(project);
-        Ok(lease)
-    }
-
-    /// Rejects generic, foreign-project, or replaced leases before retained
-    /// input mutation.
-    pub(crate) fn require_reuse(&self, project: &Path) -> Result<()> {
-        ensure!(
-            self.reuse_project.as_deref() == Some(project),
-            "retained synchronization requires the project/environment/toolchain lease"
-        );
-        self.validate()
-    }
 }
 
+/// Creates an immutable registration or verifies the existing matching value.
+///
+/// # Type Parameters
+///
+/// * `T` — serializable identity type that can be compared after reading.
+///
+/// # Parameters
+///
+/// * `directory` — directory holding the registration file.
+/// * `name` — registration filename relative to `directory`.
+/// * `identity` — value that must be atomically published or already present.
+///
+/// # Returns
+///
+/// Returns unit after the registration is created or verified.
+///
+/// # Errors
+///
+/// Returns an error if serialization, publication, or identity validation
+/// fails.
 fn register_identity<T: Serialize + for<'de> Deserialize<'de> + PartialEq>(
     directory: &Dir,
     name: &str,
@@ -239,6 +290,28 @@ fn register_identity<T: Serialize + for<'de> Deserialize<'de> + PartialEq>(
     })
 }
 
+/// Writes a registration through an injectable writer before atomic
+/// publication.
+///
+/// # Type Parameters
+///
+/// * `T` — serializable identity type that can be compared after reading.
+/// * `W` — writer callback type for the temporary registration file.
+///
+/// # Parameters
+///
+/// * `directory` — directory holding the registration file.
+/// * `name` — permanent registration filename.
+/// * `identity` — value serialized for publication and post-write validation.
+/// * `writer` — callback that writes and syncs the temporary file contents.
+///
+/// # Returns
+///
+/// Returns unit after a complete registration is published or verified.
+///
+/// # Errors
+///
+/// Returns an error if an existing value differs or writing/publication fails.
 fn register_identity_with<T, W>(directory: &Dir, name: &str, identity: &T, writer: W) -> Result<()>
 where
     T: Serialize + for<'de> Deserialize<'de> + PartialEq,
@@ -293,6 +366,20 @@ where
 
 /// Pins a Windows directory against rename/delete while it is inspected or
 /// traversed. Unix operations remain relative to open directory descriptors.
+///
+/// # Parameters
+///
+/// * `directory` — open directory to pin on Windows.
+///
+/// # Returns
+///
+/// `Some` contains the Windows guard; `None` is returned on non-Windows
+/// systems.
+///
+/// # Errors
+///
+/// Returns an error if opening the guard or confirming the directory identity
+/// fails.
 pub(crate) fn pin_directory(directory: &Dir) -> Result<Option<cap_std::fs::File>> {
     #[cfg(windows)]
     {
@@ -322,6 +409,20 @@ pub(crate) fn pin_directory(directory: &Dir) -> Result<Option<cap_std::fs::File>
 /// Pins every Windows ancestor before relying on APIs that internally recover
 /// ambient paths. Returns an error if an ancestor is a link or cannot be held
 /// without delete sharing.
+///
+/// # Parameters
+///
+/// * `path` — path whose ancestors must remain stable during ambient
+///   operations.
+///
+/// # Returns
+///
+/// Returns one guard per pinned directory on Windows and an empty vector
+/// elsewhere.
+///
+/// # Errors
+///
+/// Returns an error for unsafe ancestors or failed directory opens.
 pub(crate) fn pin_ancestors(path: &Path) -> Result<Vec<cap_std::fs::File>> {
     #[cfg(windows)]
     {
@@ -360,26 +461,17 @@ pub(crate) fn pin_ancestors(path: &Path) -> Result<Vec<cap_std::fs::File>> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::io::Write;
 
-    use super::Lease;
     use super::register_identity;
     use super::register_identity_with;
     use crate::run_store::secure_dir;
 
-    #[test]
-    fn test_exclusive_lease_releases_on_drop() {
-        let root = tempfile::tempdir().expect("lease fixture");
-        let first = Lease::acquire(root.path(), "environment-vm").expect("first lease");
-        assert!(Lease::acquire(root.path(), "environment-vm").is_err());
-        drop(first);
-        Lease::acquire(root.path(), "environment-vm").expect("released lease");
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_drop_releases_lease_with_inherited_file_description() {
+        use super::Lease;
+
         let root = tempfile::tempdir().expect("inherited lease fixture");
         let first = Lease::acquire(root.path(), "environment-vm").expect("first lease");
         // A concurrent fork temporarily retains the same open file description,
@@ -393,24 +485,6 @@ mod tests {
         drop(inherited);
         assert!(Lease::acquire(root.path(), "environment-vm").is_err());
         drop(replacement);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_replacing_lock_file_or_directory_does_not_create_second_lease() {
-        let root = tempfile::tempdir().expect("replacement fixture");
-        let first = Lease::acquire(root.path(), "environment-vm").expect("original lease");
-        let lock = fs::read_dir(root.path().join("locks"))
-            .expect("lock directory")
-            .map(|entry| entry.expect("lock entry").path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "lock"))
-            .expect("lock file");
-        fs::rename(&lock, lock.with_extension("held")).expect("replace fixture lock inode");
-        assert!(Lease::acquire(root.path(), "environment-vm").is_err());
-        fs::rename(root.path().join("locks"), root.path().join("old-locks")).expect("replace fixture lock directory");
-        fs::create_dir(root.path().join("locks")).expect("new lock directory");
-        assert!(Lease::acquire(root.path(), "environment-vm").is_err());
-        drop(first);
     }
 
     #[test]

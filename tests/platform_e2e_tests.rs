@@ -28,7 +28,7 @@ fn run_platform(platform: &str) {
     fs::write(project.join("assets/payload.txt"), "current-workspace").expect("runtime test data");
     let source = r#"
 #[test]
-fn actual_platform_filesystem() {
+fn test_actual_platform_filesystem() {
     assert_eq!(std::env::consts::OS, "EXPECTED_PLATFORM");
     assert_eq!(std::fs::read_to_string("assets/payload.txt").expect("runtime data"), "current-workspace");
     let root = std::env::temp_dir().join(format!("platform-e2e-{}", std::process::id()));
@@ -147,25 +147,25 @@ fn actual_platform_filesystem() {
 #[test]
 #[ignore = "explicit real Linux integration test"]
 #[cfg(target_os = "linux")]
-fn linux_native() {
+fn test_native_linux_platform() {
     run_platform("linux");
 }
 
 #[test]
 #[ignore = "explicit real macOS integration test"]
 #[cfg(target_os = "macos")]
-fn macos_native() {
+fn test_native_macos_platform() {
     run_platform("macos");
 }
 
 #[test]
 #[ignore = "requires an installed Windows VM or native Windows environment"]
-fn windows_vm() {
+fn test_windows_vm_platform() {
     run_platform("windows");
 }
 
 #[test]
 #[ignore = "requires prepared Android SDK, NDK, and device or AVD"]
-fn android_emulator() {
+fn test_android_emulator_platform() {
     run_platform("android");
 }

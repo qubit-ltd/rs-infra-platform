@@ -7,6 +7,7 @@
 // =============================================================================
 //! Exclusive retained-run reuse with an immutable report directory per attempt.
 
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -17,9 +18,10 @@ use anyhow::Result;
 use anyhow::ensure;
 use cap_fs_ext::DirExt;
 use cap_std::fs::OpenOptions;
-use serde::Deserialize;
-use serde::Serialize;
 
+pub(crate) use self::allocation::Allocation;
+use self::internal::registration::Registration;
+pub(crate) use self::reuse_lease::ReuseLease;
 use crate::lease::Lease;
 use crate::model::CleanupPolicy;
 use crate::model::RunId;
@@ -33,36 +35,34 @@ use crate::run_store::read_nofollow;
 use crate::run_store::secure_dir;
 use crate::snapshot::Snapshot;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Registration {
-    version: u32,
-    project: PathBuf,
-    environment: String,
-    toolchain: String,
-    attempt: u64,
-}
-
-/// Retains both the tuple lease and the run lease until final report
-/// publication.
-pub(crate) struct Allocation {
-    pub(crate) record: RunRecord,
-    pub(crate) snapshot: Option<Snapshot>,
-    pub(crate) report_dir: PathBuf,
-    pub(crate) reuse: ReuseLease,
-}
-
-/// Serializes retained source synchronization and keeps its tuple registration.
-pub(crate) struct ReuseLease {
-    _lease: Lease,
-    registration: Registration,
-}
+mod allocation;
+mod internal;
+mod reuse_lease;
 
 /// Claims a matching stopped retained run, or allocates a new retained run.
 /// A matching run is synchronized only under both exact leases. Unsafe
 /// metadata, marker mismatches, source-layout changes, or synchronization
 /// errors are fatal; neither original project inputs nor historical reports are
 /// overwritten.
+///
+/// # Parameters
+///
+/// * `root` is the run-store directory in which retained runs are registered.
+/// * `project` is the project directory whose source snapshot may be reused.
+/// * `environment` identifies the execution environment for an exact match.
+/// * `toolchain` identifies the toolchain for an exact match.
+/// * `data` lists additional project-relative paths to include in
+///   synchronization.
+///
+/// # Returns
+///
+/// The selected run allocation. Its snapshot is `Some` when a retained run was
+/// synchronized, and `None` when a new run was created.
+///
+/// # Errors
+///
+/// Returns filesystem, lease, metadata, or synchronization errors without
+/// overwriting project inputs or historical reports.
 pub(crate) fn allocate(
     root: &Path,
     project: &Path,
@@ -190,26 +190,19 @@ pub(crate) fn allocate(
     })
 }
 
-impl ReuseLease {
-    /// Publishes the synchronized manifest before advancing the durable attempt
-    /// index. Returns ownership, serialization or IO failures while both
-    /// leases remain held.
-    pub(crate) fn save_snapshot(&self, record: &RunRecord, report_dir: &Path, snapshot: &Snapshot) -> Result<()> {
-        self._lease.require_reuse(&self.registration.project)?;
-        record
-            .lease
-            .as_ref()
-            .context("retained run lease missing")?
-            .require_run(&record.run_id.0)?;
-        write_json(report_dir, "snapshot.json", &serde_json::to_vec_pretty(snapshot)?)?;
-        write_json(
-            &record.report_dir(),
-            "reuse.json",
-            &serde_json::to_vec_pretty(&self.registration)?,
-        )
-    }
-}
-
+/// Reports whether a retained run satisfies every condition for reuse.
+///
+/// The record must belong to the local host, have cleanup disabled, be
+/// retained, have no pending guest, and have no running owned environment.
+///
+/// # Parameters
+///
+/// * `record` is the run metadata to check.
+///
+/// # Returns
+///
+/// Returns `true` only when all reuse eligibility conditions are satisfied.
+#[must_use]
 fn eligible(record: &RunRecord) -> bool {
     record.is_local_host()
         && record.policy == CleanupPolicy::Disabled
@@ -221,6 +214,23 @@ fn eligible(record: &RunRecord) -> bool {
             .all(|environment| !environment.owned || environment.stopped)
 }
 
+/// Replaces stale process ownership metadata and persists the active record.
+///
+/// This transitions the retained record to `Active` before source
+/// synchronization so the current process owns it while the reuse operation is
+/// in progress.
+///
+/// # Parameters
+///
+/// * `record` is the leased retained run record to claim for this process.
+///
+/// # Returns
+///
+/// Returns `()` after the updated active record is persisted.
+///
+/// # Errors
+///
+/// Returns an error if persisting the updated run record fails.
 fn refresh_owner(record: &mut RunRecord) -> Result<()> {
     record.pid = std::process::id();
     record.host_id = process_identity::host_id();
@@ -236,6 +246,18 @@ fn refresh_owner(record: &mut RunRecord) -> Result<()> {
     record.persist()
 }
 
+/// Returns the directory for a retained attempt, using the root for attempt
+/// zero.
+///
+/// # Parameters
+///
+/// * `root` is the retained run's report directory.
+/// * `attempt` is the durable report attempt number.
+///
+/// # Returns
+///
+/// Returns `root` for attempt zero, or its `attempt-{attempt}` child otherwise.
+#[must_use]
 fn attempt_dir(root: &Path, attempt: u64) -> PathBuf {
     if attempt == 0 {
         root.to_owned()
@@ -244,8 +266,27 @@ fn attempt_dir(root: &Path, attempt: u64) -> PathBuf {
     }
 }
 
+/// Writes and synchronizes a JSON artifact through a capability-scoped
+/// directory.
+///
+/// The temporary file is created exclusively, synchronized, and renamed into
+/// place before the directory is synchronized on Unix.
+///
+/// # Parameters
+///
+/// * `root` is the capability-scoped directory containing the artifact.
+/// * `name` is the final artifact file name.
+/// * `bytes` is the serialized JSON content to publish.
+///
+/// # Returns
+///
+/// Returns `()` after the artifact has been published and synchronized.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be created, written, synchronized, or
+/// renamed.
 fn write_json(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
     let directory = secure_dir(root, false)?;
     let temporary = format!("{name}.tmp");
     let mut file = directory.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;

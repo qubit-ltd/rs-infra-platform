@@ -8,6 +8,10 @@
 //! Bounded, versioned SSH guest requests; stdout contains exactly one JSON
 //! frame.
 
+mod internal;
+mod request;
+mod response;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -30,17 +34,18 @@ use cap_fs_ext::FollowSymlinks;
 use cap_fs_ext::OpenOptionsFollowExt;
 use cap_std::fs::Dir;
 use cap_std::fs::OpenOptions;
-use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use self::internal::registration::Registration;
+use self::internal::registration_state::RegistrationState;
+pub(crate) use self::request::Request;
+pub(crate) use self::response::Response;
 use crate::cleanup::finish_run;
 use crate::lease::Lease;
 use crate::model::CleanupPolicy;
 use crate::model::EnvironmentInfo;
 use crate::model::RunId;
-use crate::model::SuiteSpec;
 use crate::process;
 use crate::process::ProcessSpec;
 use crate::run_store::RunStore;
@@ -55,67 +60,18 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) const MAX_FRAME: u64 = 4 * 1024 * 1024;
 pub(crate) const CHUNK: usize = 64 * 1024;
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Request {
-    pub(crate) protocol_version: u32,
-    pub(crate) request_id: String,
-    pub(crate) run_id: String,
-    pub(crate) lease_token: String,
-    pub(crate) op: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) action: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) manifest: Option<Vec<Entry>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) offset: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) data: Option<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) suite: Option<SuiteSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) project_relative: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) toolchain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) cleanup: Option<CleanupPolicy>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Response {
-    pub(crate) protocol_version: u32,
-    pub(crate) request_id: String,
-    pub(crate) run_id: String,
-    pub(crate) ok: bool,
-    pub(crate) payload: Value,
-    pub(crate) error: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Registration {
-    internal_id: Option<RunId>,
-    token: String,
-    owner: Option<String>,
-    #[serde(default)]
-    state: RegistrationState,
-}
-
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum RegistrationState {
-    Preparing,
-    #[default]
-    Active,
-    Rolledback,
-}
-
 /// Reads one bounded stdin JSON request and writes a single bounded JSON
 /// response. Protocol errors become `ok=false`; stdout IO failures are returned
 /// to the caller.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after writing the bounded response frame.
+///
+/// # Errors
+///
+/// Returns an error when stdin or stdout IO fails, response serialization
+/// fails, or the encoded response exceeds the protocol frame limit.
 pub(crate) fn run() -> Result<()> {
     let mut bytes = Vec::new();
     std::io::stdin().take(MAX_FRAME + 1).read_to_end(&mut bytes)?;
@@ -163,6 +119,16 @@ pub(crate) fn run() -> Result<()> {
     Ok(())
 }
 
+/// Resolves the guest data directory from its explicit override or local app
+/// data.
+///
+/// # Returns
+///
+/// Returns the configured guest root, preferring the explicit override.
+///
+/// # Errors
+///
+/// Returns an error when neither the override nor local app data is configured.
 fn guest_root() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("RS_INFRA_PLATFORM_GUEST_ROOT") {
         return Ok(path.into());
@@ -172,6 +138,21 @@ fn guest_root() -> Result<PathBuf> {
     Ok(PathBuf::from(root).join("rs-infra-platform").join("guest"))
 }
 
+/// Validates and executes one request against the guest registration store.
+///
+/// # Parameters
+///
+/// * `root` - Guest data directory containing registrations and run state.
+/// * `request` - Protocol request to dispatch.
+///
+/// # Returns
+///
+/// Returns the operation payload as JSON.
+///
+/// # Errors
+///
+/// Returns an error when validation, storage access, or the requested operation
+/// fails.
 fn dispatch(root: &Path, request: &Request) -> Result<Value> {
     ensure!(request.protocol_version == VERSION, "unsupported protocol version");
     validate_run_id(&RunId(request.run_id.clone()))?;
@@ -383,6 +364,22 @@ fn dispatch(root: &Path, request: &Request) -> Result<Value> {
     }
 }
 
+/// Persists cleanup protection when a failed command leaves its process tree
+/// running.
+///
+/// # Parameters
+///
+/// * `record` - Run record whose cleanup state must retain the process tree.
+/// * `request` - Request identifying the failed command.
+/// * `error` - Command failure inspected for an unconfirmed process stop.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after any required protection state is persisted.
+///
+/// # Errors
+///
+/// Returns an error if protection metadata cannot be persisted.
 fn protect_failed_process_tree(
     record: &mut crate::run_store::RunRecord,
     request: &Request,
@@ -413,6 +410,20 @@ fn protect_failed_process_tree(
     Ok(())
 }
 
+/// Retries stopping process trees previously recorded as unconfirmed.
+///
+/// # Parameters
+///
+/// * `record` - Mutable run record containing outstanding process-stop leases.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after eligible process trees are retried.
+///
+/// # Errors
+///
+/// Returns an error if a lease is invalid, its identity cannot be read, or
+/// persistence fails.
 fn retry_guest_processes(record: &mut crate::run_store::RunRecord) -> Result<()> {
     let directory = secure_dir(&record.report_dir(), false)?;
     let mut changed = false;
@@ -451,6 +462,22 @@ fn retry_guest_processes(record: &mut crate::run_store::RunRecord) -> Result<()>
     Ok(())
 }
 
+/// Loads a registration and verifies that the request presents its lease token.
+///
+/// # Parameters
+///
+/// * `root` - Guest data directory containing registration files.
+/// * `request` - Request whose run ID and lease token authenticate the
+///   registration.
+///
+/// # Returns
+///
+/// Returns the authenticated registration.
+///
+/// # Errors
+///
+/// Returns an error if the registration is missing, unreadable, or
+/// unauthenticated.
 fn registration(root: &Path, request: &Request) -> Result<Registration> {
     let store = open_store(root).context("guest registration store is unavailable")?;
     let directory = store
@@ -466,6 +493,21 @@ fn registration(root: &Path, request: &Request) -> Result<Registration> {
     Ok(registration)
 }
 
+/// Creates a durable, exclusive receipt so request identifiers cannot be
+/// replayed.
+///
+/// # Parameters
+///
+/// * `report_dir` - Run report directory in which the receipt is stored.
+/// * `request` - Request whose identifier becomes the exclusive receipt name.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the receipt is synced.
+///
+/// # Errors
+///
+/// Returns an error if the receipt already exists or cannot be durably written.
 fn receipt(report_dir: &Path, request: &Request) -> Result<()> {
     let directory = secure_dir(report_dir, false)?;
     let file = directory
@@ -481,6 +523,22 @@ fn receipt(report_dir: &Path, request: &Request) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replaces a registration file and syncs its contents before
+/// publication.
+///
+/// # Parameters
+///
+/// * `directory` - Registration directory used for temporary and final files.
+/// * `name` - Destination filename.
+/// * `registration` - Registration value to serialize and publish.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the replacement is synced and published.
+///
+/// # Errors
+///
+/// Returns an error if serialization, file IO, syncing, or rename fails.
 fn persist_registration(directory: &Dir, name: &str, registration: &Registration) -> Result<()> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -508,6 +566,22 @@ fn persist_registration(directory: &Dir, name: &str, registration: &Registration
     result
 }
 
+/// Allocates a run, uploads its manifest structure, and records rollback on
+/// failure.
+///
+/// # Parameters
+///
+/// * `root` - Guest data directory where the run and registration are created.
+/// * `request` - Start request containing the manifest and cleanup policy.
+///
+/// # Returns
+///
+/// Returns the registration payload after the snapshot structure is prepared.
+///
+/// # Errors
+///
+/// Returns an error if validation, allocation, upload preparation, or rollback
+/// fails.
 fn prepare(root: &Path, request: &Request) -> Result<Value> {
     ensure!(
         request.path.is_none() && request.offset.is_none() && request.data.is_none(),
@@ -599,6 +673,21 @@ fn prepare(root: &Path, request: &Request) -> Result<Value> {
     prepared
 }
 
+/// Executes the requested suite and persists complete or partial results.
+///
+/// # Parameters
+///
+/// * `record` - Prepared run record that supplies paths and execution context.
+/// * `request` - Request containing the suite to execute.
+///
+/// # Returns
+///
+/// Returns the persisted suite results and detected environment.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot is unprepared, suite execution fails, or
+/// results cannot be stored.
 fn execute(record: &crate::run_store::RunRecord, request: &Request) -> Result<Value> {
     let report = record.report_dir();
     ensure!(
@@ -640,10 +729,35 @@ fn execute(record: &crate::run_store::RunRecord, request: &Request) -> Result<Va
     Ok(value)
 }
 
+/// Builds a bounded response payload when an error retains completed commands.
+///
+/// # Parameters
+///
+/// * `error` - Failure that may carry completed command results.
+///
+/// # Returns
+///
+/// Returns `Some` with completed command results and the infrastructure error,
+/// or `None` when the error contains no completed results.
 fn partial_payload(error: &anyhow::Error) -> Option<Value> {
     crate::report::completed_results(error).map(|results| json!({"results":results,"infrastructure_error":format!("{error:#}").chars().take(8192).collect::<String>()}))
 }
 
+/// Durably writes a result under a request-specific name using atomic rename.
+///
+/// # Parameters
+///
+/// * `report` - Run report directory receiving the result.
+/// * `request` - Request providing the unique result filename.
+/// * `value` - JSON result to serialize and persist.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after the result file is synced and renamed into place.
+///
+/// # Errors
+///
+/// Returns an error if serialization, file IO, syncing, or rename fails.
 fn persist_result(report: &Path, request: &Request, value: &Value) -> Result<()> {
     let directory = secure_dir(report, false)?;
     let temporary = format!("{}.result.tmp", request.request_id);
@@ -661,6 +775,23 @@ fn persist_result(report: &Path, request: &Request, value: &Value) -> Result<()>
     Ok(())
 }
 
+/// Runs suite commands in order and attaches completed results to later
+/// failures.
+///
+/// # Parameters
+///
+/// * `record` - Run record supplying snapshot and report paths.
+/// * `request` - Request containing project, toolchain, and suite
+///   configuration.
+/// * `env` - Controlled environment passed to each spawned command.
+///
+/// # Returns
+///
+/// Returns the results of commands that completed before the suite stopped.
+///
+/// # Errors
+///
+/// Returns an error when validation or command spawning fails.
 fn execute_commands(
     record: &crate::run_store::RunRecord,
     request: &Request,
@@ -746,6 +877,20 @@ fn execute_commands(
     Ok(results)
 }
 
+/// Reads at most one protocol chunk from a validated stdout or stderr log.
+///
+/// # Parameters
+///
+/// * `report` - Run report directory containing command logs.
+/// * `request` - Read request specifying the log name and offset.
+///
+/// # Returns
+///
+/// Returns a JSON payload containing the bytes read and whether the log ended.
+///
+/// # Errors
+///
+/// Returns an error if the log name is invalid or the file cannot be read.
 fn read_log(report: &Path, request: &Request) -> Result<Value> {
     let name = request.path.as_deref().context("missing log name")?;
     ensure!(
@@ -761,16 +906,56 @@ fn read_log(report: &Path, request: &Request) -> Result<Value> {
     Ok(json!({"data":bytes,"eof":count < CHUNK}))
 }
 
+/// Rejects capability probing when the guest is not running on Windows.
+///
+/// # Parameters
+///
+/// * `_root` - Guest root, unused on unsupported platforms.
+/// * `_requirements` - Requested capabilities, unused on unsupported platforms.
+///
+/// # Returns
+///
+/// This function always returns an error on non-Windows targets.
+///
+/// # Errors
+///
+/// Always returns an error because Windows guest execution requires Windows and
+/// NTFS.
 #[cfg(not(windows))]
 fn environment(_root: &Path, _requirements: &[String]) -> Result<EnvironmentInfo> {
     bail!("Windows guest execution requires actual Windows and NTFS")
 }
 
+/// Reports that an MSVC environment cannot be initialized off Windows.
+///
+/// # Returns
+///
+/// This function always returns an error on non-Windows targets.
+///
+/// # Errors
+///
+/// Always returns an error because MSVC requires Windows.
 #[cfg(not(windows))]
 fn msvc_environment() -> Result<BTreeMap<OsString, OsString>> {
     bail!("MSVC requires Windows")
 }
 
+/// Verifies the Windows guest's NTFS, toolchain, linker, and requested
+/// capabilities.
+///
+/// # Parameters
+///
+/// * `root` - Guest run directory used for capability probes.
+/// * `requirements` - Capability names required by the suite.
+///
+/// # Returns
+///
+/// Returns the detected Windows environment and supported capability details.
+///
+/// # Errors
+///
+/// Returns an error when the filesystem, toolchain, linker, or requested
+/// capabilities are unsuitable.
 #[cfg(windows)]
 fn environment(root: &Path, requirements: &[String]) -> Result<EnvironmentInfo> {
     let mut env = msvc_environment_at(root)?;
@@ -882,6 +1067,21 @@ fn environment(root: &Path, requirements: &[String]) -> Result<EnvironmentInfo> 
     })
 }
 
+/// Builds a controlled MSVC environment from the installed Visual Studio
+/// toolchain.
+///
+/// # Parameters
+///
+/// * `root` - Guest run directory used to execute toolchain discovery commands.
+///
+/// # Returns
+///
+/// Returns the environment variables initialized by Visual Studio.
+///
+/// # Errors
+///
+/// Returns an error if Visual Studio cannot be located or its environment
+/// cannot be initialized.
 #[cfg(windows)]
 fn msvc_environment_at(root: &Path) -> Result<BTreeMap<OsString, OsString>> {
     let program_files = std::env::var_os("ProgramFiles(x86)").context("ProgramFiles(x86) is unset")?;
@@ -936,6 +1136,22 @@ fn msvc_environment_at(root: &Path) -> Result<BTreeMap<OsString, OsString>> {
     Ok(env)
 }
 
+/// Runs a bounded capability probe and decodes its captured output.
+///
+/// # Parameters
+///
+/// * `root` - Guest run directory used as the probe working directory.
+/// * `argv` - Program and arguments for the bounded probe.
+/// * `env` - Controlled environment supplied to the probe.
+///
+/// # Returns
+///
+/// Returns the decoded probe output as text.
+///
+/// # Errors
+///
+/// Returns an error if the command fails, exceeds output limits, or emits
+/// invalid text.
 #[cfg(windows)]
 fn helper(root: &Path, argv: &[&str], env: &BTreeMap<OsString, OsString>) -> Result<String> {
     let spec = ProcessSpec {
@@ -994,6 +1210,20 @@ fn helper(root: &Path, argv: &[&str], env: &BTreeMap<OsString, OsString>) -> Res
     String::from_utf8(bytes).context("capability output is not UTF-8")
 }
 
+/// Measures remaining space on the volume containing the guest run root.
+///
+/// # Parameters
+///
+/// * `root` - Guest run directory on the volume to measure.
+///
+/// # Returns
+///
+/// Returns the remaining volume capacity in bytes.
+///
+/// # Errors
+///
+/// Returns an error if the probe fails or its output is not an unsigned
+/// integer.
 #[cfg(windows)]
 fn available_space(root: &Path) -> Result<u64> {
     let mut env = BTreeMap::new();

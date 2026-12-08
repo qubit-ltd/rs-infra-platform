@@ -16,45 +16,46 @@ use anyhow::Result;
 use anyhow::ensure;
 use serde::Deserialize;
 
+mod native_config;
+mod storage_config;
+
+pub(crate) use self::native_config::NativeConfig;
+pub(crate) use self::storage_config::StorageConfig;
+
+/// Machine settings for storage and platform-specific execution backends.
+///
+/// Missing storage and native sections use their defaults. Optional backend
+/// tables are retained so their schemas can be validated before execution.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostConfig {
+    /// Persistent state directory, resolved to the per-user default when empty.
     #[serde(default)]
     pub(crate) storage: StorageConfig,
+    /// Native execution settings, defaulting to the `cargo` executable.
     #[serde(default)]
     pub(crate) native: NativeConfig,
+    /// Optional Windows backend settings, validated as a table when present.
     pub(crate) windows: Option<toml::Value>,
+    /// Optional Android backend settings, validated as a table when present.
     pub(crate) android: Option<toml::Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct StorageConfig {
-    #[serde(default)]
-    pub(crate) root: PathBuf,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NativeConfig {
-    #[serde(default = "default_cargo")]
-    pub(crate) cargo: String,
-}
-
-fn default_cargo() -> String {
-    "cargo".to_owned()
-}
-
-impl Default for NativeConfig {
-    fn default() -> Self {
-        Self { cargo: default_cargo() }
-    }
 }
 
 impl HostConfig {
     /// Loads the explicitly selected machine file, or the optional user
     /// default. Rejects unknown fields, non-table backend settings, and
     /// nonabsolute state roots.
+    ///
+    /// # Returns
+    ///
+    /// Returns the validated settings with missing storage roots resolved to
+    /// the platform's per-user default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the selected file cannot be read or parsed, the
+    /// configured values are invalid, or either backend settings table fails
+    /// schema validation.
     pub(crate) fn load() -> Result<Self> {
         let explicit = std::env::var_os("RS_INFRA_PLATFORM_CONFIG");
         let path = match &explicit {
@@ -94,12 +95,31 @@ impl HostConfig {
     }
 }
 
+/// Resolves the current user's home directory from the platform environment.
+///
+/// # Returns
+///
+/// Returns the home directory path supplied by the platform environment.
+///
+/// # Errors
+///
+/// Returns an error when the platform's home-directory environment variable
+/// is unavailable.
 fn home() -> Result<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .context("cannot determine user home directory")
 }
 
+/// Selects the platform's conventional per-user cache directory for state.
+///
+/// # Returns
+///
+/// Returns the platform-specific persistent state directory.
+///
+/// # Errors
+///
+/// Returns an error when resolving the fallback home directory fails.
 fn default_storage() -> Result<PathBuf> {
     if cfg!(windows) {
         Ok(std::env::var_os("LOCALAPPDATA")

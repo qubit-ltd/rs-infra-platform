@@ -7,20 +7,45 @@
 // =============================================================================
 //! Conservative host and process identity checks for abandoned-run recovery.
 
+mod internal;
+use self::internal::observation::Observation;
+
 /// Reads the stable local machine identity; unavailable or empty identity is
 /// `None`.
+///
+/// # Returns
+///
+/// The stable local machine identity, or `None` when it is unavailable.
+#[must_use]
+#[inline]
 pub(crate) fn host_id() -> Option<String> {
     platform::host_id()
 }
 
 /// Reads an exact kernel boot-session identity where supported, otherwise
 /// `None`. Windows deliberately provides no wall-clock/uptime approximation.
+///
+/// # Returns
+///
+/// The exact boot-session identity when supported, or `None` otherwise.
+#[must_use]
+#[inline]
 pub(crate) fn boot_id() -> Option<String> {
     platform::boot_id()
 }
 
 /// Reads the process creation identity, returning `None` if unavailable or
 /// exited.
+///
+/// # Parameters
+///
+/// - `pid`: The operating-system process identifier to inspect.
+///
+/// # Returns
+///
+/// `Some` contains the exact creation identity of a live process. `None` means
+/// the process is dead or its identity could not be determined.
+#[must_use]
 pub(crate) fn process_start(pid: u32) -> Option<String> {
     match platform::observe(pid) {
         Observation::Alive(start) => Some(start),
@@ -35,6 +60,22 @@ pub(crate) fn process_start(pid: u32) -> Option<String> {
 /// without a recorded creation identity yield `None`.
 /// Callers must also retain the run lease while acting on this point-in-time
 /// result.
+///
+/// # Parameters
+///
+/// - `recorded_host`: The stored machine identity; empty or absent values yield
+///   `None`.
+/// - `recorded_boot`: The stored boot identity, when the platform provides one.
+/// - `pid`: The operating-system process identifier to inspect.
+/// - `recorded_start`: The stored process creation identity; a live process
+///   cannot be confirmed without a nonempty value.
+///
+/// # Returns
+///
+/// `Some(true)` confirms the same live process, `Some(false)` proves it is no
+/// longer the recorded process, and `None` means identity or liveness is
+/// indeterminate.
+#[must_use]
 pub(crate) fn owner_alive(
     recorded_host: Option<&str>,
     recorded_boot: Option<&str>,
@@ -60,12 +101,6 @@ pub(crate) fn owner_alive(
     }
 }
 
-enum Observation {
-    Alive(String),
-    Dead,
-    Unknown,
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use std::fs;
@@ -73,6 +108,12 @@ mod platform {
 
     use super::Observation;
 
+    /// Reads Linux's stable machine ID, returning `None` if it cannot be read.
+    ///
+    /// # Returns
+    ///
+    /// The trimmed machine ID, or `None` when the file is unavailable or empty.
+    #[must_use]
     pub(super) fn host_id() -> Option<String> {
         fs::read_to_string("/etc/machine-id")
             .ok()
@@ -80,6 +121,12 @@ mod platform {
             .filter(|value| !value.is_empty())
     }
 
+    /// Reads the current kernel boot UUID, returning `None` if unavailable.
+    ///
+    /// # Returns
+    ///
+    /// The trimmed boot UUID, or `None` when the file is unavailable or empty.
+    #[must_use]
     pub(super) fn boot_id() -> Option<String> {
         fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .ok()
@@ -87,6 +134,16 @@ mod platform {
             .filter(|value| !value.is_empty())
     }
 
+    /// Observes Linux process state without treating concealed processes as
+    /// dead.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: The operating-system process identifier to inspect.
+    ///
+    /// # Returns
+    ///
+    /// The process state and exact start time when available.
     pub(super) fn observe(pid: u32) -> Observation {
         let Ok(native_pid) = i32::try_from(pid) else {
             return Observation::Unknown;
@@ -111,6 +168,16 @@ mod platform {
         }
     }
 
+    /// Parses `/proc/<pid>/stat`, preserving the exact start-time field.
+    ///
+    /// # Parameters
+    ///
+    /// - `stat`: The contents read from the process's stat file.
+    ///
+    /// # Returns
+    ///
+    /// The parsed process state, or `Unknown` for malformed or incomplete
+    /// input.
     fn parse_stat(stat: &str) -> Observation {
         // comm can contain whitespace and closing parentheses; fields follow the last
         // `) `.
@@ -161,6 +228,13 @@ mod platform {
 
     use super::Observation;
 
+    /// Reads the hardware UUID reported by `ioreg`, when available.
+    ///
+    /// # Returns
+    ///
+    /// The nonempty hardware UUID, or `None` if the command or output is
+    /// unusable.
+    #[must_use]
     pub(super) fn host_id() -> Option<String> {
         // Use the system utility by absolute path; IOPlatformUUID is the hardware UUID.
         let output = Command::new("/usr/sbin/ioreg")
@@ -181,6 +255,12 @@ mod platform {
         })
     }
 
+    /// Reads the exact boot-session UUID exposed by the kernel.
+    ///
+    /// # Returns
+    ///
+    /// The nonempty boot-session UUID, or `None` if the kernel query fails.
+    #[must_use]
     pub(super) fn boot_id() -> Option<String> {
         let mut bytes = [0_u8; 128];
         let mut length = bytes.len();
@@ -202,6 +282,15 @@ mod platform {
         (!value.is_empty()).then(|| value.to_owned())
     }
 
+    /// Observes process creation time and liveness through `proc_pidinfo`.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: The operating-system process identifier to inspect.
+    ///
+    /// # Returns
+    ///
+    /// The process state and exact start time when available.
     pub(super) fn observe(pid: u32) -> Observation {
         let Ok(native_pid) = i32::try_from(pid) else {
             return Observation::Unknown;
@@ -262,6 +351,13 @@ mod platform {
 
     use super::Observation;
 
+    /// Reads the machine GUID from the Windows registry.
+    ///
+    /// # Returns
+    ///
+    /// The nonempty machine GUID, or `None` if the registry value is
+    /// unavailable.
+    #[must_use]
     pub(super) fn host_id() -> Option<String> {
         let key: Vec<u16> = "SOFTWARE\\Microsoft\\Cryptography\0".encode_utf16().collect();
         let name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
@@ -287,12 +383,27 @@ mod platform {
         (!value.is_empty()).then_some(value)
     }
 
+    /// Reports no boot ID because Windows has no stable public boot UUID API.
+    ///
+    /// # Returns
+    ///
+    /// Always `None`; process creation identity is used instead.
+    #[must_use]
     pub(super) fn boot_id() -> Option<String> {
         // Windows has no public stable per-boot UUID API. Exact process creation time
         // still permits recovery without guessing a boot time from adjustable clocks.
         None
     }
 
+    /// Observes process creation time and wait state through a process handle.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: The operating-system process identifier to inspect.
+    ///
+    /// # Returns
+    ///
+    /// The process state and exact creation time when available.
     pub(super) fn observe(pid: u32) -> Observation {
         if pid == 0 {
             return Observation::Unknown;
@@ -336,91 +447,40 @@ mod platform {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use super::Observation;
+
+    /// Reports no host identity on unsupported platforms.
+    ///
+    /// # Returns
+    ///
+    /// Always `None` because this platform has no supported host identity
+    /// query.
+    #[must_use]
     pub(super) fn host_id() -> Option<String> {
         None
     }
+
+    /// Reports no boot identity on unsupported platforms.
+    ///
+    /// # Returns
+    ///
+    /// Always `None` because this platform has no supported boot identity
+    /// query.
+    #[must_use]
     pub(super) fn boot_id() -> Option<String> {
         None
     }
+
+    /// Reports process state as unknown when no platform implementation exists.
+    ///
+    /// # Parameters
+    ///
+    /// - `_pid`: The operating-system process identifier, unused on this
+    ///   platform.
+    ///
+    /// # Returns
+    ///
+    /// Always `Unknown` because process state cannot be queried here.
     pub(super) fn observe(_pid: u32) -> Observation {
         Observation::Unknown
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Read;
-    use std::process::Command;
-    use std::process::Stdio;
-
-    use super::boot_id;
-    use super::host_id;
-    use super::owner_alive;
-    use super::process_start;
-
-    #[test]
-    fn test_foreign_or_unknown_host_remains_unknown() {
-        assert_eq!(owner_alive(None, None, std::process::id(), None), None);
-        assert_eq!(
-            owner_alive(Some("foreign-host-fixture"), None, std::process::id(), None),
-            None
-        );
-    }
-
-    #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn test_self_is_alive_and_reused_identity_is_dead() {
-        let host = host_id().expect("host identity");
-        let boot = boot_id();
-        let pid = std::process::id();
-        let start = process_start(pid).expect("current process start identity");
-        assert_eq!(owner_alive(Some(&host), boot.as_deref(), pid, Some(&start)), Some(true));
-        assert_eq!(
-            owner_alive(Some(&host), boot.as_deref(), pid, Some("different-start")),
-            Some(false)
-        );
-        assert_eq!(owner_alive(Some(&host), boot.as_deref(), pid, None), None);
-        assert_eq!(owner_alive(Some(&host), None, pid, Some(&start)), Some(true));
-        assert_eq!(owner_alive(Some(&host), boot.as_deref(), 0, Some(&start)), None);
-        if boot.is_some() {
-            assert_eq!(
-                owner_alive(Some(&host), Some("previous-boot-fixture"), pid, Some(&start)),
-                Some(false)
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn test_exited_child_is_dead() {
-        let host = host_id().expect("host identity");
-        let boot = boot_id();
-        let mut child = Command::new(std::env::current_exe().expect("test executable"))
-            .args(["--ignored", "test_process_fixture_wait"])
-            .env("RS_INFRA_IDENTITY_TEST_FIXTURE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn identity fixture");
-        let pid = child.id();
-        let start = process_start(pid).expect("child process start identity");
-        assert_eq!(owner_alive(Some(&host), boot.as_deref(), pid, Some(&start)), Some(true));
-        drop(child.stdin.take());
-        assert!(child.wait().expect("wait fixture").success());
-        assert_eq!(
-            owner_alive(Some(&host), boot.as_deref(), pid, Some(&start)),
-            Some(false)
-        );
-    }
-
-    #[test]
-    #[ignore = "subprocess fixture waits for its parent to close stdin"]
-    fn test_process_fixture_wait() {
-        if std::env::var_os("RS_INFRA_IDENTITY_TEST_FIXTURE").is_none() {
-            return;
-        }
-        let mut input = Vec::new();
-        std::io::stdin().read_to_end(&mut input).expect("read fixture stdin");
     }
 }

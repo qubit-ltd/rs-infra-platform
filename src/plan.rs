@@ -9,36 +9,29 @@
 
 use anyhow::Result;
 use anyhow::ensure;
-use serde::Serialize;
 
+pub(crate) use self::execution_plan::ExecutionPlan;
+pub(crate) use self::plan_entry::PlanEntry;
+pub(crate) use self::route::Route;
 use crate::config::ProjectConfig;
 use crate::model::Platform;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Route {
-    Native,
-    WindowsVm,
-    AndroidEmulator,
-    Unsupported,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct PlanEntry {
-    pub(crate) suite_id: String,
-    pub(crate) platform: Platform,
-    pub(crate) route: Route,
-    pub(crate) required: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct ExecutionPlan {
-    pub(crate) version: u32,
-    pub(crate) host: Platform,
-    pub(crate) entries: Vec<PlanEntry>,
-}
+mod execution_plan;
+mod plan_entry;
+mod route;
 
 /// Resolves a host/target pair without probing or starting the environment.
+///
+/// # Parameters
+///
+/// - `host`: The platform running the coordinator.
+/// - `target`: The platform requested by a suite.
+///
+/// # Returns
+///
+/// The route that can provide the target from the host, or `Unsupported` when
+/// no supported environment is available.
+#[inline]
 pub(crate) fn route(host: Platform, target: Platform) -> Route {
     match (host, target) {
         (left, right) if left == right && left != Platform::Android => Route::Native,
@@ -50,6 +43,23 @@ pub(crate) fn route(host: Platform, target: Platform) -> Route {
 
 /// Builds a read-only plan, rejecting unknown suite filters and required
 /// platforms excluded by the chosen suites or platform filter.
+///
+/// # Parameters
+///
+/// - `config`: The validated project suite configuration.
+/// - `host`: The platform running the coordinator.
+/// - `platforms`: An optional allowlist of platforms to include.
+/// - `suites`: An optional allowlist of suite identifiers to include.
+/// - `required`: Platforms that must appear in the resulting plan.
+///
+/// # Returns
+///
+/// The versioned plan containing all selected suite-platform entries.
+///
+/// # Errors
+///
+/// Returns an error if a requested suite is unknown or a required platform is
+/// absent after applying the suite and platform filters.
 pub(crate) fn build_plan(
     config: &ProjectConfig,
     host: Platform,
@@ -88,26 +98,4 @@ pub(crate) fn build_plan(
         host,
         entries,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::model::Platform;
-    use crate::plan::Route;
-    use crate::plan::route;
-
-    #[test]
-    fn test_all_host_target_routes() {
-        for host in [Platform::Linux, Platform::Windows, Platform::Macos] {
-            for target in [Platform::Linux, Platform::Windows, Platform::Macos, Platform::Android] {
-                let expected = match (host, target) {
-                    (left, right) if left == right => Route::Native,
-                    (Platform::Linux, Platform::Windows) => Route::WindowsVm,
-                    (Platform::Linux | Platform::Macos, Platform::Android) => Route::AndroidEmulator,
-                    _ => Route::Unsupported,
-                };
-                assert_eq!(route(host, target), expected, "host={host}, target={target}");
-            }
-        }
-    }
 }

@@ -9,11 +9,24 @@
 
 use anyhow::Result;
 
-use crate::model::CleanupPolicy;
-
-/// CLI selection takes precedence, even over an invalid environment value.
-/// Returns an error for empty or unsupported environment values without a CLI
-/// override.
+/// Resolves the cleanup setting, giving an explicit CLI choice precedence over
+/// the environment.
+///
+/// # Parameters
+///
+/// - `cli`: An explicit CLI choice. When absent, the environment value is used.
+/// - `value`: The environment value. The supported values are `1`, `true`,
+///   `on`, `0`, `false`, and `off`, matched case-insensitively. An absent value
+///   enables cleanup by default.
+///
+/// # Returns
+///
+/// Whether cleanup is enabled for the run.
+///
+/// # Errors
+///
+/// Returns an error when the environment value is empty or unsupported and
+/// there is no explicit CLI choice.
 pub(crate) fn resolve_cleanup(cli: Option<bool>, value: Option<&str>) -> Result<bool> {
     if let Some(enabled) = cli {
         return Ok(enabled);
@@ -25,32 +38,5 @@ pub(crate) fn resolve_cleanup(cli: Option<bool>, value: Option<&str>) -> Result<
             "0" | "false" | "off" => Ok(false),
             _ => anyhow::bail!("invalid RS_INFRA_PLATFORM_CLEANUP value: {raw:?}"),
         },
-    }
-}
-
-impl CleanupPolicy {
-    /// Resolves the run policy, rejecting invalid environment values without a
-    /// CLI override.
-    pub(crate) fn resolve(cli: Option<bool>, value: Option<&str>) -> Result<Self> {
-        Ok(if resolve_cleanup(cli, value)? {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_cleanup;
-
-    #[test]
-    fn cleanup_defaults_and_precedence() {
-        assert!(resolve_cleanup(None, None).expect("default"));
-        assert!(!resolve_cleanup(None, Some("OFF")).expect("environment"));
-        assert!(resolve_cleanup(Some(true), Some("0")).expect("CLI"));
-        assert!(!resolve_cleanup(Some(false), Some("invalid")).expect("CLI override"));
-        assert!(resolve_cleanup(None, Some("")).is_err());
-        assert!(resolve_cleanup(None, Some("sometimes")).is_err());
     }
 }

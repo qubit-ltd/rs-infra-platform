@@ -27,4 +27,7 @@ mod run_store;
 mod snapshot;
 mod transfer;
 
+#[cfg(test)]
+mod tests;
+
 pub use cli::run;

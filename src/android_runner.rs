@@ -27,42 +27,32 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
-use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RunnerContext {
-    pub(crate) protocol_version: u32,
-    pub(crate) run_id: String,
-    pub(crate) token: String,
-    pub(crate) serial: String,
-    pub(crate) adb: PathBuf,
-    pub(crate) readelf: PathBuf,
-    pub(crate) ndk_libraries: PathBuf,
-    pub(crate) system_libraries: Vec<String>,
-    pub(crate) target: String,
-    pub(crate) local_root: PathBuf,
-    pub(crate) report_dir: PathBuf,
-    pub(crate) project_root: PathBuf,
-    pub(crate) data: Vec<PathBuf>,
-    pub(crate) timeout_seconds: u64,
-}
+mod device_result;
+mod runner_context;
 
-#[derive(Debug, Serialize)]
-pub(crate) struct DeviceResult {
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) signal: Option<i32>,
-    pub(crate) timed_out: bool,
-    pub(crate) cancelled: bool,
-}
+use self::device_result::DeviceResult;
+pub(crate) use self::runner_context::RunnerContext;
 
 /// Executes one Cargo test artifact on the context's fixed serial. Returns the
 /// actual exit code (128 + signal for signal exits); transport, deployment and
 /// protocol failures are errors. Device logs and raw outcome remain in
 /// report_dir.
+///
+/// # Parameters
+///
+/// * `argv` - Cargo's test executable and its arguments.
+///
+/// # Returns
+///
+/// The test process exit code, including `128 + signal` for signal exits.
+///
+/// # Errors
+///
+/// Returns an error when context validation, deployment, transport, or result
+/// processing fails.
 pub(crate) fn run(argv: &[String]) -> Result<i32> {
     let path = std::env::var_os("RS_INFRA_ANDROID_CONTEXT").context("RS_INFRA_ANDROID_CONTEXT is required")?;
     let context = read_context(Path::new(&path))?;
@@ -87,6 +77,23 @@ pub(crate) fn run(argv: &[String]) -> Result<i32> {
     outcome
 }
 
+/// Stages and executes one test invocation, then retrieves its result and logs.
+///
+/// # Parameters
+///
+/// * `context` - Validated device settings and host paths for this run.
+/// * `argv` - Test executable and arguments supplied by Cargo.
+/// * `invocation` - Unique identifier used to isolate this device run.
+/// * `local` - Host directory for staging the invocation's files.
+///
+/// # Returns
+///
+/// The test process exit code, including `128 + signal` for signal exits.
+///
+/// # Errors
+///
+/// Returns an error if staging, transfer, execution, result retrieval, or log
+/// retrieval fails.
 fn run_one(context: &RunnerContext, argv: &[String], invocation: &str, local: &Path) -> Result<i32> {
     let binary = PathBuf::from(&argv[0])
         .canonicalize()
@@ -199,6 +206,20 @@ fn run_one(context: &RunnerContext, argv: &[String], invocation: &str, local: &P
     Ok(result.exit_code.unwrap_or_else(|| 128 + result.signal.unwrap_or(0)))
 }
 
+/// Reads and validates the private context file supplied to the runner.
+///
+/// # Parameters
+///
+/// * `path` - Owner-only context file path provided by the runner environment.
+///
+/// # Returns
+///
+/// The validated device and host configuration.
+///
+/// # Errors
+///
+/// Returns an error when the file is not private, exceeds the size bound, or
+/// contains invalid protocol values or paths.
 fn read_context(path: &Path) -> Result<RunnerContext> {
     let metadata = fs::symlink_metadata(path).context("read private Android context")?;
     ensure!(
@@ -247,9 +268,32 @@ fn read_context(path: &Path) -> Result<RunnerContext> {
     Ok(context)
 }
 
+/// Checks that an invocation identifier uses the bounded protocol alphabet.
+///
+/// # Parameters
+///
+/// * `value` - Candidate identifier.
+///
+/// # Returns
+///
+/// `true` when the identifier is nonempty, at most 100 bytes, and alphanumeric
+/// apart from optional hyphens.
+#[must_use]
+#[inline]
 pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 100 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
+/// Checks that an adb serial is bounded and safe as one command argument.
+///
+/// # Parameters
+///
+/// * `value` - Candidate adb serial.
+///
+/// # Returns
+///
+/// `true` when the serial satisfies the runner's length and character limits.
+#[must_use]
+#[inline]
 pub(crate) fn valid_serial(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 200
@@ -258,14 +302,48 @@ pub(crate) fn valid_serial(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
 }
+/// Checks that a value contains exactly `length` hexadecimal bytes.
+///
+/// # Parameters
+///
+/// * `value` - Candidate byte string.
+/// * `length` - Required byte length.
+///
+/// # Returns
+///
+/// `true` when every byte is an ASCII hexadecimal digit and the length matches.
+#[must_use]
+#[inline]
 fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+/// Returns the fixed remote directory for the context's run identifier.
+///
+/// # Parameters
+///
+/// * `context` - Run context containing the validated identifier.
+///
+/// # Returns
+///
+/// The absolute device-side directory assigned to this run.
+#[must_use]
 pub(crate) fn device_root(context: &RunnerContext) -> String {
     format!("/data/local/tmp/rs-infra-platform/{}", context.run_id)
 }
 
 /// Creates a random, non-shell-significant invocation or lease identifier.
+///
+/// # Parameters
+///
+/// * `length` - Number of random bytes to encode as hexadecimal.
+///
+/// # Returns
+///
+/// A lowercase hexadecimal string containing two characters per random byte.
+///
+/// # Errors
+///
+/// Returns an error if the operating system random source cannot be read.
 pub(crate) fn random_hex(length: usize) -> Result<String> {
     let mut bytes = vec![0; length];
     File::open("/dev/urandom")
@@ -275,6 +353,15 @@ pub(crate) fn random_hex(length: usize) -> Result<String> {
 }
 
 /// Writes secrets atomically to a newly created owner-only context file.
+///
+/// # Parameters
+///
+/// * `path` - Destination, which must not already exist.
+/// * `context` - Validated context serialized into the private file.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be created, written, or synchronized.
 pub(crate) fn write_context(path: &Path, context: &RunnerContext) -> Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -291,6 +378,21 @@ pub(crate) fn write_context(path: &Path, context: &RunnerContext) -> Result<()> 
 
 /// Runs an adb control command with explicit serial and bounded output/time.
 /// No user-controlled test argv enters its remote shell command.
+///
+/// # Parameters
+///
+/// * `context` - Fixed device and local paths for this run.
+/// * `args` - Control arguments passed to adb.
+/// * `timeout` - Maximum time allowed for the command.
+///
+/// # Returns
+///
+/// The bounded stdout bytes produced by adb.
+///
+/// # Errors
+///
+/// Returns an error if adb fails, exceeds the timeout or output bound, or its
+/// output files cannot be accessed.
 pub(crate) fn adb(context: &RunnerContext, args: &[String], timeout: Duration) -> Result<Vec<u8>> {
     adb_expected(context, args, timeout, 0)
 }
@@ -298,6 +400,22 @@ pub(crate) fn adb(context: &RunnerContext, args: &[String], timeout: Duration) -
 /// Executes a fixed control canary whose nonzero remote exit must survive adb.
 /// A mismatched status is a transport/capability failure rather than a test
 /// result.
+///
+/// # Parameters
+///
+/// * `context` - Fixed device and local paths for this run.
+/// * `args` - Control arguments passed to adb.
+/// * `timeout` - Maximum time allowed for the command.
+/// * `expected` - Required adb process exit status.
+///
+/// # Returns
+///
+/// The bounded stdout bytes produced by adb.
+///
+/// # Errors
+///
+/// Returns an error if adb fails, exceeds the timeout or output bound, or exits
+/// with a status other than `expected`.
 pub(crate) fn adb_expected(
     context: &RunnerContext,
     args: &[String],
@@ -342,6 +460,18 @@ pub(crate) fn adb_expected(
     Ok(fs::read(stdout)?)
 }
 
+/// Invokes one allowlisted supervisor operation on the fixed device.
+///
+/// # Parameters
+///
+/// * `context` - Fixed device and local paths for this run.
+/// * `operation` - Supervisor operation from the supported allowlist.
+/// * `invocation` - Optional invocation identifier for the operation.
+/// * `timeout` - Maximum time allowed for the adb command.
+///
+/// # Errors
+///
+/// Returns an error for invalid identifiers or operations and when adb fails.
 pub(crate) fn helper(
     context: &RunnerContext,
     operation: &str,
@@ -374,6 +504,21 @@ pub(crate) fn helper(
     Ok(())
 }
 
+/// Encodes a bounded test request using the device runner wire format.
+///
+/// # Parameters
+///
+/// * `timeout` - Device execution limit in seconds.
+/// * `args` - Test process arguments to encode.
+///
+/// # Returns
+///
+/// The versioned request record consumed by the device supervisor.
+///
+/// # Errors
+///
+/// Returns an error when the argument count, argument content, or encoded
+/// request exceeds its protocol bound.
 fn request(timeout: u64, args: &[String]) -> Result<Vec<u8>> {
     ensure!(args.len() <= 1024, "too many Android test arguments");
     let mut bytes = b"RSPAD001".to_vec();
@@ -391,6 +536,20 @@ fn request(timeout: u64, args: &[String]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Decodes and validates the bounded result record returned by the device.
+///
+/// # Parameters
+///
+/// * `bytes` - Raw result record retrieved from the device.
+///
+/// # Returns
+///
+/// The decoded process outcome and timeout/cancellation flags.
+///
+/// # Errors
+///
+/// Returns an error when the record is oversized, malformed, or internally
+/// inconsistent.
 fn parse_result(bytes: &[u8]) -> Result<DeviceResult> {
     ensure!(bytes.len() <= 4096, "Android result exceeds bound");
     let value = std::str::from_utf8(bytes).context("Android result is not UTF-8")?;
@@ -418,6 +577,17 @@ fn parse_result(bytes: &[u8]) -> Result<DeviceResult> {
     })
 }
 
+/// Verifies that an executable has the ELF machine and class for `target`.
+///
+/// # Parameters
+///
+/// * `path` - Executable or library whose ELF header is checked.
+/// * `target` - Supported Android target triple expected by the runner.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, is not little-endian ELF, or
+/// does not match the target ABI.
 fn validate_elf(path: &Path, target: &str) -> Result<()> {
     let mut header = [0_u8; 20];
     File::open(path)?
@@ -441,6 +611,21 @@ fn validate_elf(path: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolves and validates the transitive non-system shared libraries to stage.
+///
+/// # Parameters
+///
+/// * `context` - Validated NDK, system library, and target configuration.
+/// * `binary` - Test executable whose dynamic dependencies are traversed.
+///
+/// # Returns
+///
+/// A name-to-path map of deployable shared libraries required by the binary.
+///
+/// # Errors
+///
+/// Returns an error when dependencies cannot be inspected, resolved uniquely,
+/// or validated for the target ABI.
 fn libraries(context: &RunnerContext, binary: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let ndk_root = context
         .ndk_libraries
@@ -513,6 +698,16 @@ fn libraries(context: &RunnerContext, binary: &Path) -> Result<BTreeMap<String, 
     Ok(libraries)
 }
 
+/// Rejects empty, absolute, parent, and other non-normal transfer paths.
+///
+/// # Parameters
+///
+/// * `path` - Project-relative data path to validate before transfer.
+///
+/// # Errors
+///
+/// Returns an error when the path is empty or contains anything other than
+/// normal relative components.
 fn validate_relative(path: &Path) -> Result<()> {
     ensure!(
         !path.as_os_str().is_empty()
@@ -523,6 +718,18 @@ fn validate_relative(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+/// Copies one validated project data path while refusing symlinks.
+///
+/// # Parameters
+///
+/// * `root` - Project data root from which the path is resolved.
+/// * `relative` - Normal relative path below `root` to copy.
+/// * `destination` - Staging directory that receives the copied data.
+///
+/// # Errors
+///
+/// Returns an error for invalid paths, symlinks, non-regular files, or failed
+/// filesystem operations.
 fn copy_data(root: &Path, relative: &Path, destination: &Path) -> Result<()> {
     validate_relative(relative)?;
     let source = root.join(relative);
@@ -551,7 +758,34 @@ fn copy_data(root: &Path, relative: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Reads a tree into sorted relative-path and SHA-256 pairs for integrity
+/// checks.
+///
+/// # Parameters
+///
+/// * `root` - Transfer tree whose files are hashed.
+///
+/// # Returns
+///
+/// Sorted relative paths paired with the SHA-256 digest of each regular file.
+///
+/// # Errors
+///
+/// Returns an error when traversal encounters a symlink, a non-file entry, or
+/// a filesystem or read failure.
 fn tree_digest(root: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    /// Recursively collects regular-file hashes while rejecting symlinks.
+    ///
+    /// # Parameters
+    ///
+    /// * `root` - Transfer tree root used to resolve `relative`.
+    /// * `relative` - Current directory path relative to `root`.
+    /// * `output` - Accumulator for regular-file paths and hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if traversal finds a symlink or non-file entry, or a
+    /// filesystem operation fails.
     fn visit(root: &Path, relative: &Path, output: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
         let path = root.join(relative);
         let metadata = fs::symlink_metadata(&path)?;

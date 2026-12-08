@@ -30,6 +30,11 @@ use crate::run_store::read_nofollow;
 /// registration/persistence failures return Err. Disabled cleanup retains
 /// artifacts; unconfirmed stops remain `CleanupPending`. Intentional file
 /// retention alone does not count as a cleanup error.
+///
+/// # Parameters
+///
+/// `record` must be the registered run record whose exclusive lease remains
+/// held for the duration of finalization.
 pub(crate) fn finish_run(record: &mut RunRecord) -> Result<CleanupReport> {
     record
         .lease
@@ -90,6 +95,15 @@ pub(crate) fn finish_run(record: &mut RunRecord) -> Result<CleanupReport> {
     Ok(report)
 }
 
+/// Removes disposable artifacts only after validating the registered run's
+/// owner marker, directory identity, and active lease. The durable report and
+/// ownership record are stored outside this disposable directory.
+///
+/// # Parameters
+///
+/// `record` must be the registered run whose owner, directory identity, and
+/// active lease authorize artifact removal. Its durable state is updated while
+/// recording cleanup progress.
 fn remove_owned_artifacts(record: &mut RunRecord) -> Result<()> {
     let store = open_store(&record.root)?;
     let runs = store.open_dir_nofollow("runs")?;
@@ -144,6 +158,17 @@ fn remove_owned_artifacts(record: &mut RunRecord) -> Result<()> {
     Ok(())
 }
 
+/// Recursively removes entries through capability-scoped directory handles,
+/// refusing symlink traversal and validating the lease before each removal.
+/// The owner marker is skipped only for the top-level run directory when
+/// `preserve_marker` is true.
+///
+/// # Parameters
+///
+/// * `directory` is the capability-scoped directory whose entries are removed.
+/// * `lease` must remain valid and is checked before each removal.
+/// * `preserve_marker` skips the owner marker in this directory; callers enable
+///   it only for the top-level run directory.
 fn remove_contents(directory: &cap_std::fs::Dir, lease: &Lease, preserve_marker: bool) -> Result<()> {
     let names = directory
         .entries()?

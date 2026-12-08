@@ -7,16 +7,8 @@
 // =============================================================================
 //! Controlled test processes and bounded libtest result scanning.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::ffi::OsString;
 use std::fs::File;
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Seek;
-use std::io::Write;
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -24,69 +16,71 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
+use anyhow::Error;
 use anyhow::Result;
+#[cfg(any(unix, test))]
 use anyhow::ensure;
 
+use self::execution_state::ExecutionState;
+use self::internal::TreeStopFailed;
+use self::internal::open_logs;
+use self::internal::prepare_input;
+pub(crate) use self::member_identity::MemberIdentity;
+use self::process_not_started::ProcessNotStarted;
+pub(crate) use self::process_spec::ProcessSpec;
+use self::process_started::ProcessStarted;
+use self::results::scan_results;
+pub(crate) use self::stop_identity::StopIdentity;
 use crate::model::ExecutionResult;
+
+// Tracks cancellation and timeout observations while a child runs.
+mod execution_state;
+// Prepares files before a child can run user code.
+mod internal;
+// Stores process identities used by platform cleanup implementations.
+mod member_identity;
+// Marks setup failures that occurred before a child could execute user code.
+mod process_not_started;
+mod process_spec;
+// Marks setup failures that occur after a child starts.
+mod process_started;
+// Parses bounded libtest output independently from process lifecycle handling.
+mod results;
+// Stores serialized ownership identities for retryable cleanup.
+mod stop_identity;
 
 #[cfg(any(windows, test))]
 #[path = "process_windows.rs"]
 mod windows_process;
 
-pub(crate) struct ProcessSpec {
-    pub(crate) argv: Vec<String>,
-    pub(crate) cwd: PathBuf,
-    pub(crate) env: BTreeMap<OsString, OsString>,
-    pub(crate) timeout: Duration,
-    pub(crate) stdout: PathBuf,
-    pub(crate) stderr: PathBuf,
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(tag = "mechanism", deny_unknown_fields)]
-pub(crate) enum StopIdentity {
-    Unix {
-        host: String,
-        boot: String,
-        group: i32,
-        leader: MemberIdentity,
-        anchor: MemberIdentity,
-    },
-    Windows {
-        host: String,
-        job: String,
-    },
-}
-
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MemberIdentity {
-    pid: i32,
-    start: String,
-}
-
-#[derive(Debug)]
-struct TreeStopFailed {
-    identity: Option<StopIdentity>,
-}
-
-impl std::fmt::Display for TreeStopFailed {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("process tree termination remains unconfirmed")
-    }
-}
-
-impl std::error::Error for TreeStopFailed {}
+#[cfg(windows)]
+use self::windows_process as controlled;
 
 /// Reports whether an execution error requires retaining files until process
 /// termination is proven.
-pub(crate) fn tree_stop_failed(error: &anyhow::Error) -> bool {
+///
+/// # Parameters
+/// * `error` — execution error whose context chain is inspected.
+///
+/// # Returns
+/// `true` when the error carries an unconfirmed process-tree stop marker.
+#[must_use]
+#[inline]
+pub(crate) fn tree_stop_failed(error: &Error) -> bool {
     error.is::<TreeStopFailed>()
 }
 
 /// Returns a serializable identity for retrying an unconfirmed tree stop, when
 /// OS proof is available.
-pub(crate) fn stop_identity(error: &anyhow::Error) -> Option<&StopIdentity> {
+///
+/// # Parameters
+/// * `error` — error chain returned by controlled process execution.
+///
+/// # Returns
+/// `Some` when cleanup retained a retryable identity; otherwise `None`.
+#[must_use]
+#[inline]
+pub(crate) fn stop_identity(error: &Error) -> Option<&StopIdentity> {
     error
         .downcast_ref::<TreeStopFailed>()
         .and_then(|failure| failure.identity.as_ref())
@@ -94,45 +88,65 @@ pub(crate) fn stop_identity(error: &anyhow::Error) -> Option<&StopIdentity> {
 
 /// Retries only an owned OS identity; false means identity or live-state proof
 /// is still insufficient.
+///
+/// # Parameters
+/// * `identity` — serialized identity retained from an earlier stop failure.
+///
+/// # Returns
+/// `true` only when termination is proven; `false` when ownership or live state
+/// cannot be established.
+///
+/// # Errors
+/// Returns an error when the operating system cannot safely inspect the
+/// identity.
+#[inline]
 pub(crate) fn retry_stop(identity: &StopIdentity) -> Result<bool> {
     controlled::retry_stop(identity)
 }
 
-#[derive(Debug)]
-struct ProcessNotStarted {
-    message: String,
-}
-
-impl std::fmt::Display for ProcessNotStarted {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ProcessNotStarted {}
-
-#[derive(Debug)]
-struct ProcessStarted;
-
-impl std::fmt::Display for ProcessStarted {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("process started before setup failed")
-    }
-}
-
-impl std::error::Error for ProcessStarted {}
-
 /// Identifies failures before user code could execute, allowing callers to
 /// revoke an unsent request.
-pub(crate) fn process_not_started(error: &anyhow::Error) -> bool {
+///
+/// # Parameters
+/// * `error` — setup or execution error returned by the process runner.
+///
+/// # Returns
+/// `true` when the error chain confirms that user code could not have run.
+#[must_use]
+#[inline]
+pub(crate) fn process_not_started(error: &Error) -> bool {
     error.is::<ProcessNotStarted>()
 }
 
-fn before_spawn(error: anyhow::Error) -> anyhow::Error {
+/// Tags setup errors that occur before user code can run.
+///
+/// # Parameters
+/// * `error` — owned setup failure to preserve in the error chain.
+///
+/// # Returns
+/// The same failure with a typed marker identifying it as a pre-spawn error.
+#[must_use]
+fn before_spawn(error: Error) -> Error {
     let message = error.to_string();
-    error.context(ProcessNotStarted { message })
+    error.context(ProcessNotStarted::new(message))
 }
 
+/// Combines the operation result with mandatory process-tree cleanup.
+///
+/// # Type Parameters
+/// * `T` — value returned by the requested process operation.
+///
+/// # Parameters
+/// * `primary` — result of the requested process operation.
+/// * `stopped` — result of stopping and observing the child tree.
+/// * `identity` — optional owned identity retained for a later retry.
+///
+/// # Returns
+/// The primary value when the operation and cleanup both succeed.
+///
+/// # Errors
+/// Propagates the operation failure and adds an unconfirmed-stop marker when
+/// cleanup fails. If both fail, preserves the operation as the primary cause.
 fn finish_after_stop<T>(primary: Result<T>, stopped: Result<()>, identity: Option<StopIdentity>) -> Result<T> {
     match stopped {
         Ok(()) => primary,
@@ -147,6 +161,18 @@ fn finish_after_stop<T>(primary: Result<T>, stopped: Result<()>, identity: Optio
     }
 }
 
+/// Validates a macOS process-list byte count before interpreting its entries.
+///
+/// # Parameters
+/// * `bytes` — byte count reported by the process enumeration API.
+/// * `known_absent` — whether an independent check proved the group absent.
+///
+/// # Returns
+/// The number of complete PID entries, which can be zero for a proven absent
+/// group.
+///
+/// # Errors
+/// Returns an error when the count cannot safely describe a complete PID list.
 #[cfg(any(target_os = "macos", test))]
 fn observed_pid_count(bytes: i32, known_absent: bool) -> Result<usize> {
     ensure!(
@@ -163,6 +189,17 @@ fn observed_pid_count(bytes: i32, known_absent: bool) -> Result<usize> {
 /// Observes an already owned Unix group until every task has released its live
 /// process resources. Never sends signals; returns an error when state cannot
 /// be inspected or the timeout expires.
+///
+/// # Parameters
+/// * `group` — dedicated process group identifier, greater than one.
+/// * `timeout` — maximum time to wait for live members to disappear.
+///
+/// # Errors
+/// Returns an error for an invalid group, inspection failure, or expired
+/// timeout.
+///
+/// # Panics
+/// Panics if the timeout cannot be represented as a deadline.
 #[cfg(unix)]
 pub(crate) fn wait_unix_group_stopped(group: i32, timeout: Duration) -> Result<()> {
     ensure!(group > 1, "invalid process group for termination observation");
@@ -176,6 +213,19 @@ pub(crate) fn wait_unix_group_stopped(group: i32, timeout: Duration) -> Result<(
 /// entire tree with a Job Object atomically during creation. Returns errors for
 /// invalid arguments, log IO, spawn, wait, or process-tree termination
 /// failures.
+///
+/// # Parameters
+/// * `spec` — executable, arguments, environment, working directory, timeout,
+///   and output paths.
+/// * `cancelled` — shared flag observed while waiting for the child.
+///
+/// # Returns
+/// The observed exit code, cancellation/timeout state, result counts, and log
+/// paths.
+///
+/// # Errors
+/// Returns setup, spawn, wait, log-reading, or process-tree cleanup failures.
+#[inline]
 pub(crate) fn run(spec: &ProcessSpec, cancelled: &AtomicBool) -> Result<ExecutionResult> {
     run_inner(spec, cancelled, None, None)
 }
@@ -183,7 +233,20 @@ pub(crate) fn run(spec: &ProcessSpec, cancelled: &AtomicBool) -> Result<Executio
 /// Runs a trusted VS environment helper through cmd.exe /u /d /s /c with a
 /// verbatim script tail. Callers must generate the script themselves; suite
 /// arguments must use `run` instead.
+///
+/// # Parameters
+/// * `spec` — process configuration; `argv` supplies the command executable.
+/// * `script` — trusted script text passed verbatim to `cmd.exe`.
+/// * `cancelled` — shared cancellation flag observed during execution.
+///
+/// # Returns
+/// The exit status, cancellation and timeout state, test counts, and output
+/// paths.
+///
+/// # Errors
+/// Returns command setup, spawn, execution, or cleanup failures.
 #[cfg(windows)]
+#[inline]
 pub(crate) fn run_windows_script(
     spec: &ProcessSpec,
     script: &OsStr,
@@ -195,39 +258,47 @@ pub(crate) fn run_windows_script(
 /// Provides finite stdin bytes using a temporary file, so an unread pipe cannot
 /// block cancellation. The temporary file is owned by this call and removed
 /// automatically; errors include temporary IO.
+///
+/// # Parameters
+/// * `spec` — process configuration and output paths.
+/// * `cancelled` — shared cancellation flag observed during execution.
+/// * `input` — exact bytes supplied on standard input.
+///
+/// # Returns
+/// The observed execution result and output log paths.
+///
+/// # Errors
+/// Returns temporary-file, setup, spawn, execution, or cleanup failures.
 pub(crate) fn run_with_input(spec: &ProcessSpec, cancelled: &AtomicBool, input: &[u8]) -> Result<ExecutionResult> {
-    let directory = spec
-        .stdout
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let stdin = (|| -> Result<File> {
-        let mut stdin = tempfile::tempfile_in(directory).context("create controlled process input")?;
-        stdin.write_all(input).context("write controlled process input")?;
-        stdin.rewind().context("rewind controlled process input")?;
-        Ok(stdin)
-    })()
-    .map_err(before_spawn)?;
+    let stdin = prepare_input(&spec.stdout, input).map_err(before_spawn)?;
     run_inner(spec, cancelled, Some(stdin), None)
 }
 
+/// Performs shared process setup and execution for the public crate-internal
+/// entry points.
+///
+/// Opens the logs before checking the initial cancellation flag. After a
+/// successful spawn, it stops the process tree and reaps the child before
+/// opening the stdout log for result scanning.
+///
+/// # Parameters
+/// * `spec` — process configuration and output destinations.
+/// * `cancelled` — shared cancellation flag.
+/// * `stdin` — optional owned input file already positioned at its beginning.
+/// * `raw_tail` — optional Windows command script passed verbatim.
+///
+/// # Returns
+/// The exit code, execution state, parsed test counts, and output file paths.
+///
+/// # Errors
+/// Returns setup, spawn, wait, log-reading, or process-tree cleanup failures.
 fn run_inner(
     spec: &ProcessSpec,
     cancelled: &AtomicBool,
     stdin: Option<File>,
     raw_tail: Option<&OsStr>,
 ) -> Result<ExecutionResult> {
-    let (stdout, stderr) = (|| -> Result<_> {
-        ensure!(!spec.argv.is_empty(), "process argv must not be empty");
-        ensure!(
-            spec.stdout != spec.stderr,
-            "stdout and stderr must use distinct log files"
-        );
-        let stdout = File::create(&spec.stdout).context("create process stdout log")?;
-        let stderr = File::create(&spec.stderr).context("create process stderr log")?;
-        Ok((stdout, stderr))
-    })()
-    .map_err(before_spawn)?;
+    let (stdout, stderr) = open_logs(spec).map_err(before_spawn)?;
     let mut result = ExecutionResult {
         exit_code: None,
         timed_out: false,
@@ -262,142 +333,76 @@ fn run_inner(
     Ok(result)
 }
 
-#[derive(Default)]
-struct ExecutionState {
-    cancelled: bool,
-    timed_out: bool,
-}
-
+/// Polls a child until exit, cancellation, or timeout, then stops its tree.
+///
+/// # Parameters
+/// * `process` — controlled child whose exit and process tree are observed.
+/// * `cancelled` — shared cancellation flag checked between polls.
+/// * `timeout` — maximum duration to wait for child exit.
+///
+/// # Returns
+/// The observed cancellation and timeout state.
+///
+/// # Errors
+/// Returns polling or process-tree termination failures.
 fn drive_process(
     process: &mut controlled::Process,
     cancelled: &AtomicBool,
     timeout: Duration,
 ) -> Result<ExecutionState> {
-    let mut result = ExecutionState::default();
-    let start = Instant::now();
-    let primary = (|| -> Result<ExecutionState> {
-        loop {
-            if cancelled.load(Ordering::Relaxed) {
-                result.cancelled = true;
-                break;
-            }
-            if process.poll_exit().context("poll controlled process")? {
-                break;
-            }
-            if start.elapsed() >= timeout {
-                result.timed_out = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(result)
-    })();
+    let primary = observe_process(process, cancelled, timeout);
     // Even successful parents may leave children running and holding log or target
     // files.
     let identity = process.stop_identity();
     finish_after_stop(primary, process.stop_tree(), identity)
 }
 
-#[derive(Default)]
-struct Counts {
-    passed: u64,
-    failed: u64,
-    ignored: u64,
-}
-
-fn scan_results(file: File) -> Result<Counts> {
-    let mut reader = BufReader::new(file);
-    let mut counts = Counts::default();
-    let mut line = Vec::new();
-    let mut oversized = false;
+/// Polls the child and records the cancellation or timeout condition that ends
+/// observation.
+///
+/// # Parameters
+/// * `process` — controlled child whose exit state is polled.
+/// * `cancelled` — shared cancellation flag checked between polls.
+/// * `timeout` — maximum duration to wait for child exit.
+///
+/// # Returns
+/// The observed cancellation and timeout state.
+///
+/// # Errors
+/// Returns an error when polling the child fails.
+fn observe_process(
+    process: &mut controlled::Process,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Result<ExecutionState> {
+    let mut result = ExecutionState::default();
+    let start = Instant::now();
     loop {
-        let buffer = reader.fill_buf().context("read test result log")?;
-        if buffer.is_empty() {
-            if !oversized {
-                add_summary(&line, &mut counts)?;
-            }
+        if cancelled.load(Ordering::Relaxed) {
+            result.cancelled = true;
             break;
         }
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let length = newline.map_or(buffer.len(), |index| index + 1);
-        if !oversized && line.len() + length <= 16 * 1024 {
-            line.extend_from_slice(&buffer[..length]);
-        } else {
-            oversized = true;
-            line.clear();
+        if process.poll_exit().context("poll controlled process")? {
+            break;
         }
-        reader.consume(length);
-        if newline.is_some() {
-            if !oversized {
-                add_summary(&line, &mut counts)?;
-            }
-            line.clear();
-            oversized = false;
+        if start.elapsed() >= timeout {
+            result.timed_out = true;
+            break;
         }
+        thread::sleep(Duration::from_millis(10));
     }
-    Ok(counts)
-}
-
-fn add_summary(line: &[u8], total: &mut Counts) -> Result<()> {
-    let Ok(line) = std::str::from_utf8(line) else {
-        return Ok(());
-    };
-    let Some(summary) = line.trim_end().strip_prefix("test result: ") else {
-        return Ok(());
-    };
-    let Some((status, fields)) = summary.split_once(". ") else {
-        return Ok(());
-    };
-    if status != "ok" && status != "FAILED" {
-        return Ok(());
-    }
-    let mut fields = fields.split(';');
-    let mut counter = |suffix: &str| fields.next()?.trim().strip_suffix(suffix)?.parse::<u64>().ok();
-    let (Some(passed), Some(failed), Some(ignored)) = (counter(" passed"), counter(" failed"), counter(" ignored"))
-    else {
-        return Ok(());
-    };
-    if counter(" measured").is_none() || counter(" filtered out").is_none() {
-        return Ok(());
-    }
-    let Some(duration) = fields
-        .next()
-        .and_then(|field| field.trim().strip_prefix("finished in "))
-        .and_then(|duration| duration.strip_suffix('s'))
-        .and_then(|duration| duration.parse::<f64>().ok())
-    else {
-        return Ok(());
-    };
-    if !duration.is_finite() || duration < 0.0 || fields.next().is_some() {
-        return Ok(());
-    }
-    total.passed = total
-        .passed
-        .checked_add(passed)
-        .context("libtest passed count overflow")?;
-    total.failed = total
-        .failed
-        .checked_add(failed)
-        .context("libtest failed count overflow")?;
-    total.ignored = total
-        .ignored
-        .checked_add(ignored)
-        .context("libtest ignored count overflow")?;
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(unix)]
 mod controlled {
-    use std::ffi::OsStr;
-    use std::fs::File;
+    // Stores reuse-resistant process observations returned by platform queries.
+    mod member_state;
+    mod process;
+
     use std::io;
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt;
-    use std::process::Child;
-    use std::process::Command;
-    use std::process::Stdio;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::path::Path;
     use std::ptr::null_mut;
     use std::thread;
     use std::time::Duration;
@@ -405,20 +410,64 @@ mod controlled {
 
     use anyhow::Context;
     use anyhow::Result;
+    #[cfg(not(target_os = "macos"))]
+    use anyhow::bail;
+    use anyhow::ensure;
+    use libc::_exit;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
+    use libc::ESRCH;
+    #[cfg(target_os = "macos")]
+    use libc::PROC_PIDTBSDINFO;
+    use libc::SIG_SETMASK;
+    use libc::SIGKILL;
+    #[cfg(target_os = "linux")]
+    use libc::SYS_close_range;
+    #[cfg(target_os = "macos")]
+    use libc::SZOMB;
+    use libc::close;
+    use libc::fork;
+    #[cfg(target_os = "macos")]
+    use libc::gethostuuid;
+    use libc::kill;
+    use libc::pid_t;
+    use libc::pipe;
+    #[cfg(target_os = "macos")]
+    use libc::proc_bsdinfo;
+    #[cfg(target_os = "macos")]
+    use libc::proc_listpids;
+    #[cfg(target_os = "macos")]
+    use libc::proc_pidinfo;
+    use libc::read;
+    use libc::setsid;
+    use libc::sigfillset;
+    use libc::sigprocmask;
+    use libc::sigset_t;
+    #[cfg(target_os = "linux")]
+    use libc::syscall;
+    #[cfg(target_os = "macos")]
+    use libc::sysctlbyname;
+    #[cfg(target_os = "macos")]
+    use libc::timespec;
+    use libc::waitpid;
+    use libc::write;
 
+    use self::member_state::MemberState;
+    pub(super) use self::process::Process;
     use super::MemberIdentity;
-    use super::ProcessSpec;
     use super::StopIdentity;
 
-    pub(super) struct Process {
-        pub(super) child: Child,
-        group: libc::pid_t,
-        lifetime: Option<UnixStream>,
-        acknowledgement: UnixStream,
-        identity: Option<StopIdentity>,
-        stopped: bool,
-    }
-
+    /// Retries observation only when the retained identity belongs to this
+    /// host.
+    ///
+    /// # Parameters
+    /// * `identity` — serialized process identity retained after a stop
+    ///   failure.
+    ///
+    /// # Returns
+    /// `true` only when termination is proven; otherwise `false`.
+    ///
+    /// # Errors
+    /// Returns an error when the host or process state cannot be inspected.
     pub(super) fn retry_stop(identity: &StopIdentity) -> Result<bool> {
         let StopIdentity::Unix {
             host,
@@ -448,16 +497,32 @@ mod controlled {
         Ok(false)
     }
 
-    struct MemberState {
-        start: String,
-        group: i32,
-    }
-
+    /// Treats missing processes and ESRCH as proof that a process disappeared.
+    ///
+    /// # Parameters
+    /// * `error` — operating-system error returned while inspecting a process.
+    ///
+    /// # Returns
+    /// `true` for a missing process; otherwise `false`.
     #[cfg(any(target_os = "linux", target_os = "android", test))]
+    #[must_use]
+    #[inline]
     fn process_disappeared(error: &io::Error) -> bool {
-        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
     }
 
+    /// Detects live sibling threads hidden behind a zombie group leader.
+    ///
+    /// # Parameters
+    /// * `fields` — whitespace fields following the command name in `/proc`
+    ///   stat.
+    ///
+    /// # Returns
+    /// Whether a zombie leader still reports sibling threads.
+    ///
+    /// # Errors
+    /// Returns an error when the stat record omits or malforms its thread
+    /// count.
     #[cfg(any(target_os = "linux", target_os = "android", test))]
     fn zombie_leader_has_threads(fields: &[&str]) -> Result<bool> {
         if !matches!(fields.first(), Some(&"Z" | &"X" | &"x")) {
@@ -469,6 +534,16 @@ mod controlled {
         Ok(threads > 1)
     }
 
+    /// Reads a process start token and group from its procfs stat record.
+    ///
+    /// # Parameters
+    /// * `pid` — process identifier queried in procfs.
+    ///
+    /// # Returns
+    /// The process identity, or `None` if the process disappeared.
+    ///
+    /// # Errors
+    /// Returns an error when procfs data is inaccessible or malformed.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn member_state(pid: i32) -> Result<Option<MemberState>> {
         let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -486,33 +561,41 @@ mod controlled {
         Ok(Some(MemberState { start, group }))
     }
 
+    /// Reads a process start token and group from the macOS process table.
+    ///
+    /// # Parameters
+    /// * `pid` — process identifier queried through the process table.
+    ///
+    /// # Returns
+    /// The process identity, or `None` if the process disappeared.
+    ///
+    /// # Errors
+    /// Returns an error when the process table call fails or returns incomplete
+    /// data.
     #[cfg(target_os = "macos")]
     fn member_state(pid: i32) -> Result<Option<MemberState>> {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let expected = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        let used = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                expected,
-            )
-        };
-        if used == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(error).context("read recorded macOS process identity");
-        }
-        anyhow::ensure!(used == expected, "incomplete recorded macOS process identity");
-        Ok(Some(MemberState {
+        let info = macos_process_info(
+            pid,
+            "read recorded macOS process identity",
+            "incomplete recorded macOS process identity",
+        )?;
+        Ok(info.map(|info| MemberState {
             start: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
             group: info.pbi_pgid as i32,
         }))
     }
 
+    /// Reads the machine identifier used to bind a retry identity to this host.
+    ///
+    /// The Linux and Android machine ID is stable across reboots and is paired
+    /// with `boot_identity` so a saved process identity cannot be reused
+    /// after reboot.
+    ///
+    /// # Returns
+    /// The machine ID with surrounding whitespace removed.
+    ///
+    /// # Errors
+    /// Returns an error when the machine ID file cannot be read.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn host_identity() -> Result<String> {
         Ok(std::fs::read_to_string("/etc/machine-id")
@@ -521,6 +604,17 @@ mod controlled {
             .to_owned())
     }
 
+    /// Reads the boot identifier used to reject identities from an earlier
+    /// boot.
+    ///
+    /// Linux and Android expose this identifier through procfs; it is paired
+    /// with the machine ID when validating a saved process identity.
+    ///
+    /// # Returns
+    /// The current boot ID with surrounding whitespace removed.
+    ///
+    /// # Errors
+    /// Returns an error when procfs cannot provide the boot identifier.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn boot_identity() -> Result<String> {
         Ok(std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -529,22 +623,42 @@ mod controlled {
             .to_owned())
     }
 
+    /// Reads the host UUID used to bind a retry identity to this machine.
+    ///
+    /// macOS supplies the UUID through `gethostuuid`; the bounded system call
+    /// avoids waiting indefinitely for host identity lookup.
+    ///
+    /// # Returns
+    /// The host UUID encoded as lowercase hexadecimal without separators.
+    ///
+    /// # Errors
+    /// Returns an error when the system call cannot retrieve the host UUID.
     #[cfg(target_os = "macos")]
     fn host_identity() -> Result<String> {
         let mut uuid = [0_u8; 16];
-        let timeout = libc::timespec { tv_sec: 1, tv_nsec: 0 };
-        if unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &timeout) } != 0 {
+        let timeout = timespec { tv_sec: 1, tv_nsec: 0 };
+        if unsafe { gethostuuid(uuid.as_mut_ptr(), &timeout) } != 0 {
             return Err(io::Error::last_os_error()).context("read macOS process owner UUID");
         }
         Ok(uuid.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
+    /// Reads the boot session UUID used to reject stale retry identities.
+    ///
+    /// macOS exposes the current boot session through `kern.bootsessionuuid`.
+    /// This value prevents a saved process identity from crossing reboots.
+    ///
+    /// # Returns
+    /// The current boot session UUID with trailing NUL bytes removed.
+    ///
+    /// # Errors
+    /// Returns an error when sysctl fails or the returned bytes are not UTF-8.
     #[cfg(target_os = "macos")]
     fn boot_identity() -> Result<String> {
         let mut bytes = [0_u8; 128];
         let mut size = bytes.len();
         if unsafe {
-            libc::sysctlbyname(
+            sysctlbyname(
                 c"kern.bootsessionuuid".as_ptr(),
                 bytes.as_mut_ptr().cast(),
                 &mut size,
@@ -558,29 +672,73 @@ mod controlled {
         Ok(std::str::from_utf8(&bytes[..size])?.trim_end_matches('\0').to_owned())
     }
 
+    /// Reports that process identity inspection is unsupported on this Unix.
+    ///
+    /// # Parameters
+    /// * `_pid` — process identifier, unused because this platform has no
+    ///   inspector.
+    ///
+    /// # Returns
+    /// No identity is returned on this unsupported platform.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-platform error.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     fn member_state(_pid: i32) -> Result<Option<MemberState>> {
-        anyhow::bail!("process identity unsupported on this Unix")
+        bail!("process identity unsupported on this Unix")
     }
+    /// Reports that machine identity inspection is unsupported on this Unix.
+    ///
+    /// Platforms other than Linux, Android, and macOS have no implemented
+    /// stable host identifier for validating retry ownership.
+    ///
+    /// # Returns
+    /// No identity is returned because inspection is unsupported.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-platform error.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     fn host_identity() -> Result<String> {
-        anyhow::bail!("machine identity unsupported on this Unix")
+        bail!("machine identity unsupported on this Unix")
     }
+    /// Reports that boot identity inspection is unsupported on this Unix.
+    ///
+    /// Platforms other than Linux, Android, and macOS have no implemented
+    /// boot identifier for rejecting stale retry ownership.
+    ///
+    /// # Returns
+    /// No identity is returned because inspection is unsupported.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-platform error.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     fn boot_identity() -> Result<String> {
-        anyhow::bail!("boot identity unsupported on this Unix")
+        bail!("boot identity unsupported on this Unix")
     }
 
+    /// Captures both group leader and watchdog anchor identities for safe
+    /// retries.
+    ///
+    /// # Parameters
+    /// * `group` — dedicated process group and leader identifier.
+    /// * `anchor` — watchdog anchor process identifier.
+    ///
+    /// # Returns
+    /// The host-bound identity used to validate later stop retries.
+    ///
+    /// # Errors
+    /// Returns an error when either process identity cannot be captured or
+    /// validated.
     fn recorded_identity(group: i32, anchor: i32) -> Result<StopIdentity> {
         let leader = member_state(group)?.context("process leader identity disappeared")?;
         let member = member_state(anchor)?.context("process anchor identity disappeared")?;
-        anyhow::ensure!(
+        ensure!(
             member.group == group && leader.group == group,
             "process group identity changed during startup"
         );
         let host = host_identity()?;
         let boot = boot_identity()?;
-        anyhow::ensure!(!host.is_empty() && !boot.is_empty(), "empty process owner identity");
+        ensure!(!host.is_empty() && !boot.is_empty(), "empty process owner identity");
         Ok(StopIdentity::Unix {
             host,
             boot,
@@ -596,13 +754,25 @@ mod controlled {
         })
     }
 
-    pub(super) fn wait_group_stopped(group: libc::pid_t, timeout: Duration) -> Result<()> {
+    /// Waits until inspection proves that a process group has no live members.
+    ///
+    /// # Parameters
+    /// * `group` — process group identifier inspected for live members.
+    /// * `timeout` — maximum duration to wait for all members to disappear.
+    ///
+    /// # Errors
+    /// Returns an error if inspection fails or live members remain past the
+    /// timeout.
+    ///
+    /// # Panics
+    /// Panics if adding the timeout to the current instant overflows.
+    pub(super) fn wait_group_stopped(group: pid_t, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
             if !group_has_live_members(group)? {
                 return Ok(());
             }
-            anyhow::ensure!(
+            ensure!(
                 Instant::now() < deadline,
                 "live process group {group} still holds resources; termination pending"
             );
@@ -610,8 +780,19 @@ mod controlled {
         }
     }
 
+    /// Scans procfs for live processes and threads that still belong to a
+    /// group.
+    ///
+    /// # Parameters
+    /// * `group` — process group identifier being inspected.
+    ///
+    /// # Returns
+    /// Whether a non-zombie process or thread remains in the group.
+    ///
+    /// # Errors
+    /// Returns an error when process or thread state cannot be inspected.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn group_has_live_members(group: libc::pid_t) -> Result<bool> {
+    fn group_has_live_members(group: pid_t) -> Result<bool> {
         for entry in std::fs::read_dir("/proc").context("enumerate processes before cleanup")? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
@@ -623,7 +804,7 @@ mod controlled {
                 Err(error) => return Err(error).context("inspect process group before cleanup"),
             };
             let Some((_, fields)) = stat.rsplit_once(')') else {
-                anyhow::bail!("malformed process stat");
+                bail!("malformed process stat");
             };
             let fields: Vec<_> = fields.split_whitespace().collect();
             if fields.get(2).and_then(|field| field.parse::<i32>().ok()) != Some(group) {
@@ -632,35 +813,59 @@ mod controlled {
             if zombie_leader_has_threads(&fields)? {
                 return Ok(true);
             }
-            // A zombie main thread can still have live sibling threads owning file handles.
-            let tasks = match std::fs::read_dir(entry.path().join("task")) {
-                Ok(tasks) => tasks,
-                Err(error) if process_disappeared(&error) => continue,
-                Err(error) => {
-                    return Err(error).context("enumerate process threads before cleanup");
-                }
-            };
-            for task in tasks {
-                let stat = match std::fs::read_to_string(task?.path().join("stat")) {
-                    Ok(stat) => stat,
-                    Err(error) if process_disappeared(&error) => continue,
-                    Err(error) => {
-                        return Err(error).context("inspect process thread before cleanup");
-                    }
-                };
-                let state = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, fields)| fields.split_whitespace().next());
-                if !matches!(state, Some("Z" | "X" | "x")) {
-                    return Ok(true);
-                }
+            if process_has_live_threads(&entry.path())? {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Checks whether any thread still holds resources in a group member.
+    ///
+    /// # Parameters
+    /// * `process` — procfs directory of the group member being inspected.
+    ///
+    /// # Returns
+    /// Whether a thread is live, including siblings of a zombie main thread.
+    /// Returns false if the process disappears before enumeration.
+    ///
+    /// # Errors
+    /// Returns an error if procfs cannot enumerate or inspect the threads.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn process_has_live_threads(process: &Path) -> Result<bool> {
+        let tasks = match std::fs::read_dir(process.join("task")) {
+            Ok(tasks) => tasks,
+            Err(error) if process_disappeared(&error) => return Ok(false),
+            Err(error) => return Err(error).context("enumerate process threads before cleanup"),
+        };
+        for task in tasks {
+            let stat = match std::fs::read_to_string(task?.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(error) if process_disappeared(&error) => continue,
+                Err(error) => return Err(error).context("inspect process thread before cleanup"),
+            };
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().next());
+            if !matches!(state, Some("Z" | "X" | "x")) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Uses the process table to find non-zombie members of a process group.
+    ///
+    /// # Parameters
+    /// * `group` — process group identifier being inspected.
+    ///
+    /// # Returns
+    /// Whether a non-zombie process remains in the group.
+    ///
+    /// # Errors
+    /// Returns an error when the process table cannot be inspected safely.
     #[cfg(target_os = "macos")]
-    fn group_has_live_members(group: libc::pid_t) -> Result<bool> {
+    fn group_has_live_members(group: pid_t) -> Result<bool> {
         const PROC_PGRP_ONLY: u32 = 2;
         let mut capacity = 128;
         loop {
@@ -668,39 +873,18 @@ mod controlled {
             let bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
             // SAFETY: the output buffer is properly aligned and sized for the requested PID
             // list.
-            let used = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, group as u32, pids.as_mut_ptr().cast(), bytes) };
-            let known_absent = used == 0
-                && unsafe { libc::kill(-group, 0) } < 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let used = unsafe { proc_listpids(PROC_PGRP_ONLY, group as u32, pids.as_mut_ptr().cast(), bytes) };
+            let known_absent =
+                used == 0 && unsafe { kill(-group, 0) } < 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH);
             let count = super::observed_pid_count(used, known_absent)?;
             if used >= bytes {
                 capacity *= 2;
-                anyhow::ensure!(capacity <= 1_048_576, "process group exceeds inspection limit");
+                ensure!(capacity <= 1_048_576, "process group exceeds inspection limit");
                 continue;
             }
             pids.truncate(count);
             for pid in pids.into_iter().filter(|pid| *pid > 0) {
-                let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-                let expected = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-                // SAFETY: info is a correctly sized initialized output structure.
-                let used = unsafe {
-                    libc::proc_pidinfo(
-                        pid,
-                        libc::PROC_PIDTBSDINFO,
-                        0,
-                        (&mut info as *mut libc::proc_bsdinfo).cast(),
-                        expected,
-                    )
-                };
-                if used == 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() == Some(libc::ESRCH) {
-                        continue;
-                    }
-                    return Err(error).context("inspect process before cleanup");
-                }
-                anyhow::ensure!(used == expected, "incomplete process state before cleanup");
-                if info.pbi_pgid == group as u32 && info.pbi_status != libc::SZOMB {
+                if is_live_group_member(pid, group)? {
                     return Ok(true);
                 }
             }
@@ -708,242 +892,177 @@ mod controlled {
         }
     }
 
+    /// Checks that an enumerated macOS PID still names a live member of the
+    /// group.
+    ///
+    /// # Parameters
+    /// * `pid` — positive process identifier from the process table.
+    /// * `group` — group the process must still belong to.
+    ///
+    /// # Returns
+    /// Whether the member still exists in the group and is not a zombie.
+    ///
+    /// # Errors
+    /// Returns an error when process inspection fails or yields an incomplete
+    /// record.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn is_live_group_member(pid: pid_t, group: pid_t) -> Result<bool> {
+        let info = macos_process_info(
+            pid,
+            "inspect process before cleanup",
+            "incomplete process state before cleanup",
+        )?;
+        Ok(info.is_some_and(|info| info.pbi_pgid == group as u32 && info.pbi_status != SZOMB))
+    }
+
+    /// Reads one complete BSD process-table record for identity or liveness
+    /// checks.
+    ///
+    /// # Parameters
+    /// * `pid` — process identifier queried through the process table.
+    /// * `read_error` — context attached to a failed OS lookup.
+    /// * `incomplete_error` — diagnostic for a record with the wrong byte
+    ///   count.
+    ///
+    /// # Returns
+    /// `Some` for a complete record and `None` when the process disappeared.
+    ///
+    /// # Errors
+    /// Returns an error for other lookup failures or an incomplete record.
+    #[cfg(target_os = "macos")]
+    fn macos_process_info(
+        pid: pid_t,
+        read_error: &'static str,
+        incomplete_error: &'static str,
+    ) -> Result<Option<proc_bsdinfo>> {
+        // SAFETY: the record's integer fields and arrays permit zero initialization.
+        let mut info: proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let expected = std::mem::size_of::<proc_bsdinfo>() as i32;
+        // SAFETY: info is a correctly sized initialized output structure.
+        let used = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut proc_bsdinfo).cast(),
+                expected,
+            )
+        };
+        if used == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ESRCH) {
+                return Ok(None);
+            }
+            return Err(error).context(read_error);
+        }
+        ensure!(used == expected, incomplete_error);
+        Ok(Some(info))
+    }
+
+    /// Reports that process-group state inspection is unsupported on this Unix.
+    ///
+    /// # Parameters
+    /// * `_group` — process group identifier, unused on this platform.
+    ///
+    /// # Returns
+    /// No process state is returned on this unsupported platform.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-platform error.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    fn group_has_live_members(_group: libc::pid_t) -> Result<bool> {
-        anyhow::bail!("process group termination inspection unsupported on this Unix")
+    fn group_has_live_members(_group: pid_t) -> Result<bool> {
+        bail!("process group termination inspection unsupported on this Unix")
     }
 
-    impl Process {
-        pub(super) fn stop_identity(&self) -> Option<StopIdentity> {
-            self.identity.clone()
-        }
-        pub(super) fn spawn_spec(
-            spec: &ProcessSpec,
-            stdin: Option<File>,
-            stdout: File,
-            stderr: File,
-            raw_tail: Option<&OsStr>,
-        ) -> Result<Self> {
-            anyhow::ensure!(raw_tail.is_none(), "trusted raw scripts are only supported on Windows");
-            let mut command = Command::new(&spec.argv[0]);
-            command
-                .args(&spec.argv[1..])
-                .current_dir(&spec.cwd)
-                .envs(&spec.env)
-                .stdin(stdin.map_or_else(Stdio::null, Stdio::from))
-                .stdout(stdout)
-                .stderr(stderr);
-            Self::spawn(&mut command)
-        }
-        pub(super) fn poll_exit(&mut self) -> Result<bool> {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: only observes our unreaped child, keeping its PID/PGID reserved.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.group as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result < 0 {
-                return Err(io::Error::last_os_error()).context("observe process without reaping");
-            }
-            Ok(unsafe { info.si_pid() } != 0)
-        }
-        pub(super) fn wait(&mut self) -> Result<std::process::ExitStatus> {
-            Ok(self.child.wait()?)
-        }
-        pub(super) fn spawn(command: &mut Command) -> Result<Self> {
-            // Standard UnixStream creation sets CLOEXEC, including for concurrent spawns.
-            let (monitor, lifetime) = UnixStream::pair().context("create process lifetime channel")?;
-            let (acknowledgement, ready) = UnixStream::pair().context("create watchdog acknowledgement channel")?;
-            acknowledgement.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let monitor_fd = monitor.as_raw_fd();
-            let lifetime_fd = lifetime.as_raw_fd();
-            let acknowledgement_fd = acknowledgement.as_raw_fd();
-            let ready_fd = ready.as_raw_fd();
-            // Evaluated before fork; the fallback close loop must not query Rust state.
-            // SAFETY: sysconf has no pointer arguments or side effects on process
-            // descriptors.
-            let descriptor_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-            anyhow::ensure!(
-                descriptor_limit > 0 && descriptor_limit <= i32::MAX as libc::c_long,
-                "cannot determine watchdog descriptor limit"
-            );
-            // SAFETY: the closure uses only async-signal-safe libc operations and inline
-            // values. The watcher closes the std spawn error pipe before
-            // signaling readiness, so spawn cannot hang waiting for an
-            // inherited writer. User code starts only after readiness.
-            unsafe {
-                command.process_group(0).pre_exec(move || {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let group = libc::getpid();
-                    libc::close(lifetime_fd);
-                    let watcher = libc::fork();
-                    if watcher < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if watcher == 0 {
-                        // Detach the final watcher from the target's waitpid(-1) child set.
-                        let detached = libc::fork();
-                        if detached < 0 {
-                            let failure = 0_u8;
-                            libc::write(ready_fd, (&failure as *const u8).cast(), 1);
-                            libc::_exit(125);
-                        }
-                        if detached > 0 {
-                            libc::_exit(0);
-                        }
-                        watchdog(monitor_fd, ready_fd, group, descriptor_limit as i32);
-                    }
-                    libc::close(monitor_fd);
-                    libc::close(ready_fd);
-                    let mut message = 0_u8;
-                    let received = libc::read(acknowledgement_fd, (&mut message as *mut u8).cast(), 1);
-                    libc::close(acknowledgement_fd);
-                    let mut intermediate_status = 0;
-                    let reaped = libc::waitpid(watcher, &mut intermediate_status, 0);
-                    if received != 1 || message != 1 || reaped != watcher || intermediate_status != 0 {
-                        return Err(io::Error::from_raw_os_error(libc::EIO));
-                    }
-                    Ok(())
-                });
-            }
-            let child = command.spawn()?;
-            let group = child.id() as libc::pid_t;
-            let mut process = Self {
-                child,
-                group,
-                lifetime: Some(lifetime),
-                acknowledgement,
-                identity: None,
-                stopped: false,
-            };
-            let mut anchor = [0_u8; 4];
-            process
-                .complete_anchor_handshake(&mut anchor)
-                .map_err(|error| error.context(super::ProcessStarted))?;
-            Ok(process)
-        }
-
-        fn complete_anchor_handshake(&mut self, anchor: &mut [u8; 4]) -> Result<()> {
-            let read = self
-                .acknowledgement
-                .read_exact(anchor)
-                .context("read detached group anchor identity");
-            if let Err(error) = read {
-                let identity = self.stop_identity();
-                return super::finish_after_stop(Err(error), self.stop_tree(), identity);
-            }
-            let anchor = i32::from_ne_bytes(*anchor);
-            self.identity = recorded_identity(self.group, anchor).ok();
-            Ok(())
-        }
-
-        pub(super) fn stop_tree(&mut self) -> Result<()> {
-            if self.stopped {
-                return Ok(());
-            }
-            // Closing the coordinator's only endpoint also works when it dies under
-            // SIGKILL.
-            drop(self.lifetime.take());
-            let mut message = [0_u8];
-            let acknowledgement = self.acknowledgement.read_exact(&mut message);
-            if acknowledgement.is_ok() && message == [1] {
-                wait_group_stopped(self.group, Duration::from_secs(5))?;
-                self.stopped = true;
-                return Ok(());
-            }
-            // A missing/dead watchdog is an error, but still stop the controlled tree.
-            self.kill_group()?;
-            acknowledgement.context("wait for process watchdog termination acknowledgement")?;
-            anyhow::ensure!(message == [2], "invalid process watchdog acknowledgement");
-            wait_group_stopped(self.group, Duration::from_secs(5))?;
-            self.stopped = true;
-            Ok(())
-        }
-
-        fn kill_group(&self) -> Result<()> {
-            // SAFETY: the negative id names only the dedicated child process group.
-            if unsafe { libc::kill(-self.group, libc::SIGKILL) } != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error).context("kill child process group");
-                }
-            }
-            Ok(())
-        }
-    }
-
-    /// This runs after fork in a multithreaded process: libc calls and plain
-    /// stack data only.
-    unsafe fn watchdog(monitor: i32, ready: i32, group: libc::pid_t, descriptor_limit: i32) -> ! {
+    /// Holds the group's identity and stops its members when the controller
+    /// closes the lifetime channel. Runs after fork using only libc and stack
+    /// data.
+    ///
+    /// # Parameters
+    /// * `monitor` — lifetime channel monitored by the watchdog.
+    /// * `ready` — response channel shared with the process coordinator.
+    /// * `group` — dedicated process group to terminate on controller loss.
+    /// * `descriptor_limit` — upper bound used to close inherited descriptors.
+    ///
+    /// # Returns
+    /// Never returns to the caller; terminates the watchdog process with
+    /// `_exit`.
+    ///
+    /// # Safety
+    /// Must run only in the post-fork child. Its operations must remain limited
+    /// to async-signal-safe libc calls and initialized stack data.
+    unsafe fn watchdog(monitor: i32, ready: i32, group: pid_t, descriptor_limit: i32) -> ! {
         // SAFETY: all pointers refer to initialized stack data; every operation below
         // is async-signal-safe. No Rust IO, allocation, destructors, locks, or
         // unwinding occur.
         unsafe {
-            let mut signals: libc::sigset_t = std::mem::zeroed();
-            libc::sigfillset(&mut signals);
-            libc::sigprocmask(libc::SIG_SETMASK, &signals, null_mut());
+            let mut signals: sigset_t = std::mem::zeroed();
+            sigfillset(&mut signals);
+            sigprocmask(SIG_SETMASK, &signals, null_mut());
             // The anchor reserves the target PGID even if init reaps the leader after
             // controller death.
             let mut anchor_lifetime = [0_i32; 2];
-            if libc::pipe(anchor_lifetime.as_mut_ptr()) != 0 {
-                libc::_exit(125);
+            if pipe(anchor_lifetime.as_mut_ptr()) != 0 {
+                _exit(125);
             }
-            let anchor = libc::fork();
+            let anchor = fork();
             if anchor < 0 {
-                libc::_exit(125);
+                _exit(125);
             }
             if anchor == 0 {
                 close_inherited_descriptors(anchor_lifetime[0], -1, -1, descriptor_limit);
                 let mut byte = 0_u8;
-                while libc::read(anchor_lifetime[0], (&mut byte as *mut u8).cast(), 1) > 0 {}
-                libc::kill(-group, libc::SIGKILL);
-                libc::_exit(0);
+                while read(anchor_lifetime[0], (&mut byte as *mut u8).cast(), 1) > 0 {}
+                kill(-group, SIGKILL);
+                _exit(0);
             }
-            if libc::setsid() < 0 {
+            if setsid() < 0 {
                 let failure = 0_u8;
-                libc::write(ready, (&failure as *const u8).cast(), 1);
-                libc::_exit(125);
+                write(ready, (&failure as *const u8).cast(), 1);
+                _exit(125);
             }
             close_inherited_descriptors(monitor, ready, anchor_lifetime[1], descriptor_limit);
             let success = 1_u8;
-            if libc::write(ready, (&success as *const u8).cast(), 1) != 1 {
-                libc::kill(-group, libc::SIGKILL);
-                libc::_exit(125);
+            if write(ready, (&success as *const u8).cast(), 1) != 1 {
+                kill(-group, SIGKILL);
+                _exit(125);
             }
-            if libc::write(
-                ready,
-                (&anchor as *const libc::pid_t).cast(),
-                std::mem::size_of::<libc::pid_t>(),
-            ) != 4
-            {
-                libc::kill(-group, libc::SIGKILL);
-                libc::_exit(125);
+            if write(ready, (&anchor as *const pid_t).cast(), std::mem::size_of::<pid_t>()) != 4 {
+                kill(-group, SIGKILL);
+                _exit(125);
             }
             let mut byte = 0_u8;
-            while libc::read(monitor, (&mut byte as *mut u8).cast(), 1) > 0 {}
-            let response = if libc::kill(-group, libc::SIGKILL) == 0 {
-                1_u8
-            } else {
-                2_u8
-            };
+            while read(monitor, (&mut byte as *mut u8).cast(), 1) > 0 {}
+            let response = if kill(-group, SIGKILL) == 0 { 1_u8 } else { 2_u8 };
             // No later killpg is permitted after releasing the anchor's group identity.
             let mut status = 0;
-            libc::waitpid(anchor, &mut status, 0);
-            libc::write(ready, (&response as *const u8).cast(), 1);
-            libc::_exit(0);
+            waitpid(anchor, &mut status, 0);
+            write(ready, (&response as *const u8).cast(), 1);
+            _exit(0);
         }
     }
 
+    /// Closes inherited descriptors other than the watchdog's required
+    /// channels.
+    ///
+    /// # Parameters
+    /// * `monitor` — watchdog lifetime channel preserved across descriptor
+    ///   cleanup.
+    /// * `ready` — startup and completion response channel preserved for the
+    ///   controller.
+    /// * `anchor` — anchor lifetime channel preserved for the watchdog.
+    /// * `descriptor_limit` — exclusive upper bound for fallback descriptor
+    ///   closing.
+    ///
+    /// # Safety
+    /// Must be called in the post-fork child before the retained channels are
+    /// used. No Rust-managed handles may be used after their descriptors
+    /// are closed.
     unsafe fn close_inherited_descriptors(monitor: i32, ready: i32, anchor: i32, descriptor_limit: i32) {
-        // SAFETY: preserve exactly the two watchdog channels; all other inherited
+        // SAFETY: preserve the supplied watchdog channels. Other inherited
         // descriptors, including stdout/stderr and the Rust exec handshake
-        // writer, belong to other processes.
+        // writer, are unused in this post-fork child.
         unsafe {
             #[cfg(target_os = "linux")]
             {
@@ -956,11 +1075,11 @@ mod controlled {
                             next = next.min(kept as u32);
                         }
                     }
-                    if next > start && libc::syscall(libc::SYS_close_range, start, next - 1, 0_u32) != 0 {
+                    if next > start && syscall(SYS_close_range, start, next - 1, 0_u32) != 0 {
                         success = false;
                     }
                     if next == u32::MAX {
-                        if libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0_u32) != 0 {
+                        if syscall(SYS_close_range, u32::MAX, u32::MAX, 0_u32) != 0 {
                             success = false;
                         }
                         break;
@@ -973,298 +1092,52 @@ mod controlled {
             }
             for descriptor in 0..descriptor_limit {
                 if descriptor != monitor && descriptor != ready && descriptor != anchor {
-                    libc::close(descriptor);
+                    close(descriptor);
                 }
             }
-        }
-    }
-
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.stop_tree();
-            let _ = self.child.kill();
-            if self.stopped {
-                let _ = self.child.wait();
-            } else {
-                let _ = self.child.try_wait();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod failure_tests {
-        use std::net::Shutdown;
-        use std::process::Command;
-        use std::process::Stdio;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        use super::Process;
-        use crate::process::drive_process;
-        use crate::process::stop_identity;
-        use crate::process::tree_stop_failed;
-
-        fn fixture(mode: &str) -> (tempfile::TempDir, Process) {
-            let root = tempfile::tempdir().expect("create process failure fixture");
-            let mut command = Command::new(std::env::current_exe().expect("locate fixture executable"));
-            command
-                .args(["--exact", "process::tests::process_fixture", "--ignored", "--nocapture"])
-                .env("PLATFORM_PROCESS_MODE", mode)
-                .env("PLATFORM_PROCESS_ROOT", root.path())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            (
-                root,
-                Process::spawn(&mut command).expect("spawn real process for error path"),
-            )
-        }
-
-        #[test]
-        fn test_poll_error_preserves_primary_and_typed_stop_failure() {
-            let (_root, mut process) = fixture("zero");
-            process.child.wait().expect("force ECHILD after external reaping");
-            process
-                .acknowledgement
-                .shutdown(Shutdown::Read)
-                .expect("force acknowledgement failure");
-            let error = drive_process(&mut process, &AtomicBool::new(false), Duration::from_secs(1))
-                .err()
-                .expect("poll must fail");
-            assert!(
-                tree_stop_failed(&error),
-                "failed finally stop must retain its typed guard"
-            );
-            assert!(
-                stop_identity(&error).is_some(),
-                "available identity must survive poll failure"
-            );
-            let message = format!("{error:#}");
-            assert!(message.contains("observe process without reaping"));
-            assert!(message.contains("acknowledgement"));
-        }
-
-        #[test]
-        fn test_handshake_error_preserves_primary_and_typed_stop_failure() {
-            let (_root, mut process) = fixture("stream");
-            process
-                .acknowledgement
-                .shutdown(Shutdown::Read)
-                .expect("force handshake and stop acknowledgement failures");
-            let error = process
-                .complete_anchor_handshake(&mut [0_u8; 4])
-                .expect_err("handshake must fail");
-            assert!(
-                tree_stop_failed(&error),
-                "spawned target must not escape failed-stop guard"
-            );
-            assert!(stop_identity(&error).is_some());
-            assert!(!crate::process::process_not_started(&error));
-            assert!(format!("{error:#}").contains("read detached group anchor identity"));
-        }
-
-        #[test]
-        fn test_proc_esrch_means_disappeared_without_hiding_permission_errors() {
-            assert!(super::process_disappeared(&std::io::Error::from_raw_os_error(
-                libc::ESRCH
-            )));
-            assert!(super::process_disappeared(&std::io::Error::from_raw_os_error(
-                libc::ENOENT
-            )));
-            assert!(!super::process_disappeared(&std::io::Error::from_raw_os_error(
-                libc::EACCES
-            )));
-        }
-
-        #[test]
-        fn test_zombie_leader_does_not_hide_remaining_threads() {
-            let mut fields = vec!["0"; 20];
-            fields[0] = "Z";
-            fields[17] = "2";
-            assert!(super::zombie_leader_has_threads(&fields).expect("parse zombie thread count"));
-            fields[17] = "1";
-            assert!(!super::zombie_leader_has_threads(&fields).expect("sole zombie released resources"));
         }
     }
 }
 
-#[cfg(windows)]
-use windows_process as controlled;
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
     use std::fs;
-    use std::io::Read;
-    use std::path::Path;
+    #[cfg(unix)]
     use std::process::Command;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use std::time::Duration;
+    #[cfg(unix)]
     use std::time::Instant;
 
-    use tempfile::TempDir;
+    use anyhow::anyhow;
+    #[cfg(unix)]
+    use libc::P_PID;
+    #[cfg(unix)]
+    use libc::WEXITED;
+    #[cfg(unix)]
+    use libc::WNOHANG;
+    #[cfg(unix)]
+    use libc::WNOWAIT;
+    #[cfg(unix)]
+    use libc::id_t;
+    #[cfg(unix)]
+    use libc::pid_t;
+    #[cfg(unix)]
+    use libc::siginfo_t;
+    #[cfg(unix)]
+    use libc::waitid;
+    #[cfg(unix)]
+    use serde_json::from_slice;
+    use serde_json::to_value;
+    #[cfg(unix)]
+    use serde_json::to_vec;
     use tempfile::tempdir;
 
-    use super::ProcessSpec;
-    use super::run;
-    use super::run_with_input;
     use super::scan_results;
-
-    fn spec(mode: &str) -> (TempDir, ProcessSpec) {
-        let directory = tempdir().expect("create test process directory");
-        let spec = ProcessSpec {
-            argv: vec![
-                std::env::current_exe()
-                    .expect("locate test executable")
-                    .to_string_lossy()
-                    .into_owned(),
-                "--exact".into(),
-                "process::tests::process_fixture".into(),
-                "--ignored".into(),
-                "--nocapture".into(),
-            ],
-            cwd: directory.path().into(),
-            env: BTreeMap::from([
-                (OsString::from("PLATFORM_PROCESS_MODE"), OsString::from(mode)),
-                (
-                    OsString::from("PLATFORM_PROCESS_ROOT"),
-                    directory.path().as_os_str().into(),
-                ),
-            ]),
-            timeout: Duration::from_secs(5),
-            stdout: directory.path().join("stdout.log"),
-            stderr: directory.path().join("stderr.log"),
-        };
-        (directory, spec)
-    }
-
-    #[test]
-    #[ignore = "executed in a controlled child process"]
-    fn process_fixture() {
-        let mode = std::env::var("PLATFORM_PROCESS_MODE").expect("controlled fixture mode");
-        let root = std::env::var_os("PLATFORM_PROCESS_ROOT").expect("controlled fixture root");
-        let root = Path::new(&root);
-        match mode.as_str() {
-            #[cfg(unix)]
-            "wait-any" => {
-                let _child = Command::new(std::env::current_exe().expect("locate test executable"))
-                    .args(["--exact", "process::tests::process_fixture", "--ignored", "--nocapture"])
-                    .env("PLATFORM_PROCESS_MODE", "zero")
-                    .spawn()
-                    .expect("spawn owned child");
-                // A program is allowed to reap all of its own children without hidden waiters.
-                let mut status = 0;
-                while unsafe { libc::waitpid(-1, &mut status, 0) } > 0 {}
-                std::process::exit(0);
-            }
-            "input" => {
-                let mut input = Vec::new();
-                std::io::stdin().read_to_end(&mut input).expect("read stdin to EOF");
-                fs::write(root.join("input.bin"), input).expect("record stdin");
-                std::process::exit(0);
-            }
-            "counts" => {
-                println!(
-                    "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"
-                );
-                println!(
-                    "test result: FAILED. 1 passed; 2 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s"
-                );
-                std::process::exit(101);
-            }
-            "exit-nine" => {
-                eprintln!("controlled failure");
-                std::process::exit(9);
-            }
-            "zero" | "ignored" => {
-                let ignored = if mode == "ignored" { 4 } else { 0 };
-                println!(
-                    "test result: ok. 0 passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.00s"
-                );
-                std::process::exit(0);
-            }
-            "compile-error" => {
-                eprintln!("error: could not compile fixture");
-                std::process::exit(101);
-            }
-            "argv" => {
-                let actual: Vec<_> = std::env::args().skip(5).collect();
-                fs::write(
-                    root.join("argv.json"),
-                    serde_json::to_vec(&actual).expect("serialize argv"),
-                )
-                .expect("write argv");
-                std::process::exit(0);
-            }
-            "leaf" => loop {
-                fs::write(root.join("heartbeat"), b"alive").expect("write heartbeat");
-                thread::sleep(Duration::from_millis(20));
-            },
-            "tree" | "orphan" => {
-                fs::write(root.join("tree.pid"), std::process::id().to_string()).expect("record group leader");
-                let mut child = Command::new(std::env::current_exe().expect("locate test executable"))
-                    .args(["--exact", "process::tests::process_fixture", "--ignored", "--nocapture"])
-                    .env("PLATFORM_PROCESS_MODE", "leaf")
-                    .spawn()
-                    .expect("spawn real descendant");
-                fs::write(root.join("child.pid"), child.id().to_string()).expect("record descendant");
-                println!("descendant started");
-                if mode == "orphan" {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while !root.join("heartbeat").exists() && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    assert!(
-                        root.join("heartbeat").exists(),
-                        "real descendant must run before its parent exits"
-                    );
-                    std::process::exit(0);
-                }
-                let _ = child.wait();
-            }
-            "controller" => {
-                let child_spec = ProcessSpec {
-                    argv: vec![
-                        std::env::current_exe()
-                            .expect("locate test executable")
-                            .to_string_lossy()
-                            .into_owned(),
-                        "--exact".into(),
-                        "process::tests::process_fixture".into(),
-                        "--ignored".into(),
-                        "--nocapture".into(),
-                    ],
-                    cwd: root.into(),
-                    env: BTreeMap::from([(OsString::from("PLATFORM_PROCESS_MODE"), OsString::from("tree"))]),
-                    timeout: Duration::from_secs(30),
-                    stdout: root.join("nested.stdout"),
-                    stderr: root.join("nested.stderr"),
-                };
-                let _ = run(&child_spec, &AtomicBool::new(false));
-                std::process::exit(0);
-            }
-            "stream" => {
-                println!("stream-before-exit");
-                loop {
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-            other => panic!("unexpected fixture mode: {other}"),
-        }
-    }
-
-    #[test]
-    fn test_counts_real_libtest_summaries() {
-        let (_directory, spec) = spec("counts");
-        let result = run(&spec, &AtomicBool::new(false)).expect("run counting fixture");
-        assert_eq!(
-            (result.tests_passed, result.tests_failed, result.tests_ignored),
-            (3, 2, 4)
-        );
-        assert_eq!(result.exit_code, Some(101));
-    }
+    #[cfg(unix)]
+    use crate::tests::process_tests::spec;
 
     #[test]
     fn test_stop_error_retains_identity_through_outer_context() {
@@ -1272,26 +1145,16 @@ mod tests {
             host: "fixture-host".into(),
             job: "fixture-job".into(),
         };
-        let error = anyhow::anyhow!("termination pending")
+        let error = anyhow!("termination pending")
             .context(super::TreeStopFailed {
                 identity: Some(identity),
             })
             .context("outer backend context");
         assert!(super::tree_stop_failed(&error));
         let identity = super::stop_identity(&error).expect("typed stop identity survives contexts");
-        let encoded = serde_json::to_value(identity).expect("serialize retained identity");
+        let encoded = to_value(identity).expect("serialize retained identity");
         assert_eq!(encoded["job"], "fixture-job");
-        assert!(!super::tree_stop_failed(&anyhow::anyhow!("unrelated execution error")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_waitpid_any_does_not_wait_on_watchdog() {
-        let (_directory, mut spec) = spec("wait-any");
-        spec.timeout = Duration::from_millis(500);
-        let result = run(&spec, &AtomicBool::new(false)).expect("run wait-any fixture");
-        assert!(!result.timed_out, "target must not inherit the watchdog as its child");
-        assert_eq!(result.exit_code, Some(0));
+        assert!(!super::tree_stop_failed(&anyhow!("unrelated execution error")));
     }
 
     #[cfg(unix)]
@@ -1309,70 +1172,19 @@ mod tests {
         while !process.poll_exit().expect("observe exit") && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let mut info: siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: inspect our own child without reaping it, preserving its PID and PGID
         // identity.
         let observed = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                process.child.id() as libc::id_t,
+            waitid(
+                P_PID,
+                process.child.id() as id_t,
                 &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                WEXITED | WNOWAIT | WNOHANG,
             )
         };
         assert_eq!(observed, 0, "polling must leave the leader available for final wait");
-        assert_eq!(unsafe { info.si_pid() }, process.child.id() as libc::pid_t);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_unconfirmed_live_group_is_an_explicit_error() {
-        use std::os::unix::process::CommandExt;
-        let (_directory, spec) = spec("stream");
-        let mut child = Command::new(&spec.argv[0])
-            .args(&spec.argv[1..])
-            .envs(&spec.env)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .expect("spawn live group");
-        let result = super::controlled::wait_group_stopped(child.id() as libc::pid_t, Duration::ZERO);
-        child.kill().expect("stop this test's live group");
-        child.wait().expect("reap this test's live group");
-        assert!(result.is_err(), "live group must be pending, never reported stopped");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_retry_rejects_unknown_live_group_identity() {
-        use std::os::unix::process::CommandExt;
-        let (_directory, spec) = spec("stream");
-        let mut child = Command::new(&spec.argv[0])
-            .args(&spec.argv[1..])
-            .envs(&spec.env)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn()
-            .expect("spawn unrelated live group");
-        let identity = super::StopIdentity::Unix {
-            host: "unknown-host".into(),
-            boot: "unknown-boot".into(),
-            group: child.id() as i32,
-            leader: super::MemberIdentity {
-                pid: child.id() as i32,
-                start: "unverified".into(),
-            },
-            anchor: super::MemberIdentity {
-                pid: child.id() as i32,
-                start: "unverified".into(),
-            },
-        };
-        let result = super::retry_stop(&identity).expect("refuse unknown ownership");
-        child.kill().expect("stop unrelated test group");
-        child.wait().expect("reap unrelated test group");
-        assert!(!result, "unknown identity cannot prove this live group stopped");
+        assert_eq!(unsafe { info.si_pid() }, process.child.id() as pid_t);
     }
 
     #[cfg(unix)]
@@ -1389,25 +1201,13 @@ mod tests {
         let identity = process
             .stop_identity()
             .expect("capture leader and anchor startup identity");
-        let encoded = serde_json::to_vec(&identity).expect("serialize stop identity");
-        let identity = serde_json::from_slice(&encoded).expect("deserialize stop identity");
+        let encoded = to_vec(&identity).expect("serialize stop identity");
+        let identity = from_slice(&encoded).expect("deserialize stop identity");
         assert!(!super::retry_stop(&identity).expect("observe owned live group without killing"));
         assert!(!process.poll_exit().expect("observation must not kill the owned group"));
         process.stop_tree().expect("confirm owned group stopped");
         process.wait().expect("reap owned group leader");
         assert!(super::retry_stop(&identity).expect("already stopped group is idempotent"));
-    }
-
-    #[test]
-    fn test_input_preserves_bytes_and_reaches_eof() {
-        let (directory, spec) = spec("input");
-        let input = b"{\"argv\":[\"a b\",\"$()\"]}\n\0\xff";
-        let result = run_with_input(&spec, &AtomicBool::new(false), input).expect("run input fixture");
-        assert_eq!(result.exit_code, Some(0));
-        assert_eq!(
-            fs::read(directory.path().join("input.bin")).expect("read saved stdin"),
-            input
-        );
     }
 
     #[test]
@@ -1438,34 +1238,6 @@ mod tests {
     }
 
     #[test]
-    fn test_preexisting_cancellation_does_not_spawn() {
-        let (directory, spec) = spec("input");
-        let result = run(&spec, &AtomicBool::new(true)).expect("return preexisting cancellation");
-        assert!(result.cancelled);
-        assert_eq!(result.exit_code, None);
-        assert!(!directory.path().join("input.bin").exists());
-    }
-
-    #[test]
-    fn test_log_failure_prevents_spawn() {
-        let (directory, mut spec) = spec("input");
-        spec.stderr = directory.path().into();
-        let error = run(&spec, &AtomicBool::new(false)).expect_err("stderr directory must be rejected");
-        assert!(error.to_string().contains("create process stderr log"));
-        assert!(super::process_not_started(&error));
-        assert!(!directory.path().join("input.bin").exists());
-    }
-
-    #[test]
-    fn test_spawn_failure_retains_context() {
-        let (_directory, mut spec) = spec("input");
-        spec.argv[0] = spec.cwd.join("missing-executable").to_string_lossy().into_owned();
-        let error = run(&spec, &AtomicBool::new(false)).expect_err("missing executable must fail");
-        assert!(error.to_string().contains("spawn controlled process"));
-        assert!(super::process_not_started(&error));
-    }
-
-    #[test]
     fn test_zero_pid_list_requires_independent_absence_proof() {
         assert!(
             super::observed_pid_count(0, false).is_err(),
@@ -1475,200 +1247,5 @@ mod tests {
             super::observed_pid_count(0, true).expect("independently absent group"),
             0
         );
-    }
-
-    #[test]
-    fn test_input_preparation_error_is_before_spawn() {
-        let (directory, mut spec) = spec("input");
-        spec.stdout = directory.path().join("missing-parent/stdout");
-        let error =
-            run_with_input(&spec, &AtomicBool::new(false), b"request").expect_err("missing input storage parent");
-        assert!(super::process_not_started(&error));
-        assert!(!directory.path().join("input.bin").exists());
-    }
-
-    #[test]
-    fn test_unread_large_input_does_not_block_timeout() {
-        let (_directory, mut spec) = spec("stream");
-        spec.timeout = Duration::from_millis(150);
-        let result = run_with_input(&spec, &AtomicBool::new(false), &vec![b'x'; 4 * 1024 * 1024])
-            .expect("run unread input fixture");
-        assert!(result.timed_out);
-    }
-
-    #[test]
-    fn test_preserves_exit_nine_and_stderr() {
-        let (_directory, spec) = spec("exit-nine");
-        let result = run(&spec, &AtomicBool::new(false)).expect("run failed fixture");
-        assert_eq!(result.exit_code, Some(9));
-        assert!(
-            fs::read_to_string(&spec.stderr)
-                .expect("read stderr")
-                .contains("controlled failure")
-        );
-    }
-
-    #[test]
-    fn test_zero_and_ignored_do_not_claim_execution() {
-        for (mode, ignored) in [("zero", 0), ("ignored", 4), ("compile-error", 0)] {
-            let (_directory, spec) = spec(mode);
-            let result = run(&spec, &AtomicBool::new(false)).expect("run empty fixture");
-            assert_eq!(result.tests_passed + result.tests_failed, 0, "{mode}");
-            assert_eq!(result.tests_ignored, ignored, "{mode}");
-            assert_eq!(result.exit_code, Some(if mode == "compile-error" { 101 } else { 0 }));
-        }
-    }
-
-    #[test]
-    fn test_argv_boundaries_are_preserved() {
-        let (directory, mut spec) = spec("argv");
-        let arguments = [
-            "space value",
-            "quote\"value",
-            "$(touch should-not-exist)",
-            "semi;colon",
-            "中文",
-            "",
-        ];
-        // libtest rejects unknown positional arguments, so pass them after its
-        // separator.
-        spec.argv.push("--".into());
-        spec.argv.extend(arguments.iter().map(|argument| (*argument).into()));
-        let result = run(&spec, &AtomicBool::new(false)).expect("run argv fixture");
-        assert_eq!(result.exit_code, Some(0));
-        let actual: Vec<String> =
-            serde_json::from_slice(&fs::read(directory.path().join("argv.json")).expect("read argv"))
-                .expect("parse argv");
-        let expected: Vec<_> = std::iter::once("--").chain(arguments).map(str::to_owned).collect();
-        assert_eq!(actual, expected);
-    }
-
-    fn assert_descendant_stopped(directory: &Path) {
-        let heartbeat = directory.join("heartbeat");
-        thread::sleep(Duration::from_millis(80));
-        let first = fs::metadata(&heartbeat)
-            .expect("descendant heartbeat existed")
-            .modified()
-            .expect("heartbeat timestamp");
-        thread::sleep(Duration::from_millis(120));
-        let last = fs::metadata(&heartbeat)
-            .expect("heartbeat retained")
-            .modified()
-            .expect("heartbeat timestamp");
-        assert_eq!(first, last, "ordinary descendant must stop writing before run returns");
-    }
-
-    #[test]
-    fn test_timeout_stops_real_descendant() {
-        let (directory, mut spec) = spec("tree");
-        spec.timeout = Duration::from_millis(400);
-        let result = run(&spec, &AtomicBool::new(false)).expect("run timed out tree");
-        assert!(result.timed_out);
-        assert!(!result.cancelled);
-        assert_descendant_stopped(directory.path());
-    }
-
-    #[test]
-    fn test_cancellation_stops_real_descendant() {
-        let (directory, spec) = spec("tree");
-        let cancelled = AtomicBool::new(false);
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !directory.path().join("heartbeat").exists() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                cancelled.store(true, Ordering::Relaxed);
-            });
-            let result = run(&spec, &cancelled).expect("run cancelled tree");
-            assert!(result.cancelled);
-            assert!(!result.timed_out);
-        });
-        assert_descendant_stopped(directory.path());
-    }
-
-    #[test]
-    fn test_successful_parent_still_stops_descendant() {
-        let (directory, spec) = spec("orphan");
-        let result = run(&spec, &AtomicBool::new(false)).expect("run parent exiting early");
-        assert_eq!(result.exit_code, Some(0));
-        assert!(directory.path().join("child.pid").exists());
-        assert_descendant_stopped(directory.path());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_controller_sigkill_stops_real_grandchild() {
-        let (directory, spec) = spec("controller");
-        let mut controller = Command::new(&spec.argv[0])
-            .args(&spec.argv[1..])
-            .envs(&spec.env)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn independent controller");
-        let heartbeat = directory.path().join("heartbeat");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !heartbeat.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        controller.kill().expect("SIGKILL independent controller");
-        controller.wait().expect("reap killed controller");
-        assert!(
-            heartbeat.exists(),
-            "real grandchild must run before killing its controller"
-        );
-        thread::sleep(Duration::from_millis(100));
-        let first = fs::metadata(&heartbeat)
-            .expect("heartbeat existed")
-            .modified()
-            .expect("heartbeat time");
-        thread::sleep(Duration::from_millis(150));
-        let last = fs::metadata(&heartbeat)
-            .expect("heartbeat retained")
-            .modified()
-            .expect("heartbeat time");
-        // Always stop this test's own controlled tree, including the expected RED run.
-        let group: i32 = fs::read_to_string(directory.path().join("tree.pid"))
-            .expect("read controlled group identity")
-            .parse()
-            .expect("parse controlled group identity");
-        // SAFETY: this id was produced by our own nested run, whose leader set its
-        // process group.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
-        }
-        assert_eq!(
-            first, last,
-            "controller SIGKILL must stop its ordinary test grandchildren"
-        );
-    }
-
-    #[test]
-    fn test_stdout_is_streamed_before_exit() {
-        let (_directory, spec) = spec("stream");
-        let cancelled = AtomicBool::new(false);
-        thread::scope(|scope| {
-            let running = scope.spawn(|| run(&spec, &cancelled));
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut observed = false;
-            while Instant::now() < deadline {
-                if fs::read_to_string(&spec.stdout).is_ok_and(|text| text.contains("stream-before-exit")) {
-                    observed = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            cancelled.store(true, Ordering::Relaxed);
-            assert!(
-                running
-                    .join()
-                    .expect("join process thread")
-                    .expect("run streaming fixture")
-                    .cancelled
-            );
-            assert!(observed, "stdout must reach disk while process remains running");
-        });
     }
 }

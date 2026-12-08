@@ -15,24 +15,31 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
-use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-/// One regular file or directory from the frozen host snapshot.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Entry {
-    pub(crate) path: String,
-    pub(crate) directory: bool,
-    pub(crate) size: u64,
-    pub(crate) digest: String,
-}
+/// Defines the manifest record used by the transfer protocol.
+mod entry;
+
+pub(crate) use self::entry::Entry;
 
 /// Rejects traversal, NTFS aliases, reserved names, and case-insensitive
 /// collisions. Links have no transfer representation and are rejected while
 /// enumerating the snapshot.
+///
+/// # Parameters
+///
+/// * `entries` — manifest records to validate, including file digests.
+///
+/// # Returns
+///
+/// Returns `()` when every entry satisfies the transfer manifest contract.
+///
+/// # Errors
+///
+/// Returns an error when a path is unsafe, duplicated under Windows
+/// case-insensitive comparison, has an invalid digest, or conflicts with a
+/// file used as a parent directory.
 pub(crate) fn validate_manifest(entries: &[Entry]) -> Result<()> {
     ensure!(entries.len() <= 100_000, "snapshot manifest exceeds entry limit");
     let mut seen = BTreeSet::new();
@@ -68,6 +75,19 @@ pub(crate) fn validate_manifest(entries: &[Entry]) -> Result<()> {
 
 /// Validates the protocol's portable slash-delimited relative path.
 /// Returns errors for all Windows special syntax, reserved names, or traversal.
+///
+/// # Parameters
+///
+/// * `path` — a UTF-8, slash-delimited path relative to the transfer root.
+///
+/// # Returns
+///
+/// Returns `()` when the path is valid for the transfer protocol.
+///
+/// # Errors
+///
+/// Returns an error for empty or oversized paths, invalid components, Windows
+/// special characters, trailing dots or spaces, and reserved device names.
 pub(crate) fn validate_path(path: &str) -> Result<()> {
     ensure!(!path.is_empty() && path.len() <= 30_000, "invalid relative path length");
     for part in path.split('/') {
@@ -97,6 +117,20 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 /// Enumerates only regular files/directories and hashes their actual snapshot
 /// bytes. Returns errors for links, non-UTF-8 names, special files, or unsafe
 /// NTFS layouts.
+///
+/// # Parameters
+///
+/// * `root` — the directory whose current contents form the transfer snapshot.
+///
+/// # Returns
+///
+/// Returns one entry per regular file or directory, with regular files hashed
+/// from their contents.
+///
+/// # Errors
+///
+/// Returns an error when enumeration, metadata access, path conversion,
+/// validation, or hashing fails.
 pub(crate) fn manifest(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     collect(root, root, &mut entries)?;
@@ -104,6 +138,22 @@ pub(crate) fn manifest(root: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Adds one directory level and its descendants to the snapshot manifest.
+///
+/// # Parameters
+///
+/// * `root` — the snapshot root used to produce relative entry paths.
+/// * `directory` — the directory currently being enumerated.
+/// * `entries` — the manifest vector receiving discovered entries.
+///
+/// # Returns
+///
+/// Returns `()` after all entries in the directory subtree are appended.
+///
+/// # Errors
+///
+/// Returns an error for directory I/O failures, unsupported file types,
+/// symlinks, non-UTF-8 names, or file hashing failures.
 fn collect(root: &Path, directory: &Path, entries: &mut Vec<Entry>) -> Result<()> {
     for child in fs::read_dir(directory).context("read source snapshot")? {
         let child = child?;
@@ -141,6 +191,18 @@ fn collect(root: &Path, directory: &Path, entries: &mut Vec<Entry>) -> Result<()
 }
 
 /// Streams a SHA-256 digest without allocating a complete source or log file.
+///
+/// # Parameters
+///
+/// * `path` — the regular file whose contents are hashed.
+///
+/// # Returns
+///
+/// Returns the digest as 64 lowercase hexadecimal characters.
+///
+/// # Errors
+///
+/// Returns an error when opening or reading the file fails.
 pub(crate) fn digest_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
@@ -153,35 +215,4 @@ pub(crate) fn digest_file(path: &Path) -> Result<String> {
         hash.update(&bytes[..count]);
     }
     Ok(hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Entry;
-    use super::validate_manifest;
-    fn file(path: &str) -> Entry {
-        Entry {
-            path: path.into(),
-            directory: false,
-            size: 0,
-            digest: "00".repeat(32),
-        }
-    }
-    #[test]
-    fn test_windows_manifest_rejects_unsafe_names_and_aliases() {
-        for name in [
-            "../escape",
-            "/absolute",
-            "C:/file",
-            "a\\b",
-            "aux.txt",
-            "name.",
-            "file:ads",
-            "space ",
-        ] {
-            assert!(validate_manifest(&[file(name)]).is_err(), "must reject {name}");
-        }
-        assert!(validate_manifest(&[file("Src/lib.rs"), file("src/LIB.rs")]).is_err());
-        assert!(validate_manifest(&[file("same"), file("same")]).is_err());
-    }
 }

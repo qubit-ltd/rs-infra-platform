@@ -8,7 +8,7 @@
 #[cfg(test)]
 mod tests {
     #[test]
-    fn platform_smoke() {
+    fn test_platform_smoke() {
         let root = std::env::temp_dir().join(format!("platform-smoke-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("create smoke directory");
         std::fs::write(root.join("source"), b"current-workspace").expect("write smoke data");

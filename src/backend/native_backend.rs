@@ -8,9 +8,19 @@
 //! Native execution inside the tool-owned source snapshot and build directory.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::ffi::CStr;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::ffi::CString;
 use std::ffi::OsString;
 use std::fs;
-use std::path::Component;
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicU64;
@@ -20,7 +30,19 @@ use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(not(any(unix, windows)))]
+use anyhow::bail;
 use anyhow::ensure;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use libc::statfs;
+#[cfg(unix)]
+use libc::uname;
+#[cfg(unix)]
+use libc::utsname;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 
 use crate::backend::Backend;
 use crate::executor::cancelled;
@@ -34,15 +56,36 @@ use crate::model::SessionContext;
 use crate::model::SuiteSpec;
 use crate::process;
 use crate::process::ProcessSpec;
+use crate::report::with_completed_results;
+use crate::run_store::secure_dir;
 
+/// Holds command-policy and filesystem requirement helpers for native
+/// execution.
+mod internal;
+
+/// Adds a process-local sequence to temporary native requirement probe names.
 static PROBE_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Runs suites directly on the host using the selected native toolchain.
 pub(crate) struct NativeBackend {
+    /// Host configuration used to select the Cargo executable.
     settings: NativeConfig,
+    /// Host details captured when the backend starts.
     environment: Option<EnvironmentInfo>,
 }
 
 impl NativeBackend {
+    /// Creates a native backend with no probed environment.
+    ///
+    /// # Parameters
+    ///
+    /// * `settings` - Host configuration containing the Cargo executable.
+    ///
+    /// # Returns
+    ///
+    /// A backend ready for capability probing.
+    #[must_use]
+    #[inline]
     pub(crate) fn new(settings: NativeConfig) -> Self {
         Self {
             settings,
@@ -52,6 +95,12 @@ impl NativeBackend {
 }
 
 impl Backend for NativeBackend {
+    /// Checks whether the configured Cargo executable can be started.
+    ///
+    /// # Returns
+    ///
+    /// The Cargo capability, with launch failures represented as a capability
+    /// state.
     fn probe(&self) -> Result<Capability> {
         match Command::new(&self.settings.cargo)
             .arg("--version")
@@ -63,7 +112,7 @@ impl Backend for NativeBackend {
                 "cargo --version failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Capability::Unconfigured(format!(
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Capability::Unconfigured(format!(
                 "Cargo program is unavailable: {}",
                 self.settings.cargo
             ))),
@@ -71,10 +120,25 @@ impl Backend for NativeBackend {
         }
     }
 
+    /// Prepares host artifact directories and records toolchain details.
+    ///
+    /// # Parameters
+    ///
+    /// * `context` - The session paths and selected Rust toolchain.
+    ///
+    /// # Returns
+    ///
+    /// The host platform, target, operating system, filesystem, and tool
+    /// versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an owned directory cannot be created, the host
+    /// platform is unsupported, or the selected Cargo or Rust compiler cannot
+    /// be queried or does not report the required information.
     fn start(&mut self, context: &SessionContext) -> Result<EnvironmentInfo> {
         for path in [context.host_run_dir.join("tmp"), context.host_run_dir.join("target")] {
-            crate::run_store::secure_dir(&path, true)
-                .with_context(|| format!("create native artifact directory {}", path.display()))?;
+            secure_dir(&path, true).with_context(|| format!("create native artifact directory {}", path.display()))?;
         }
         let version = Command::new(&self.settings.cargo)
             .arg("--version")
@@ -127,12 +191,33 @@ impl Backend for NativeBackend {
         Ok(environment)
     }
 
+    /// Runs the suite commands within the owned snapshot and artifact
+    /// directory.
+    ///
+    /// # Parameters
+    ///
+    /// * `suite` - Commands, target, requirements, and timeout for this run.
+    /// * `context` - The owned snapshot, artifact, report, and toolchain paths.
+    ///
+    /// # Returns
+    ///
+    /// Results for commands attempted before completion or the first failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot cannot be resolved, the environment
+    /// has not started, a host requirement fails, or a command fails
+    /// validation, launch, or reporting.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the suite timeout exceeds the range of the platform's
+    /// monotonic clock when computing the deadline.
     fn execute(&mut self, suite: &SuiteSpec, context: &SessionContext) -> Result<Vec<ExecutionResult>> {
         let owned_root = context
             .snapshot_root
             .canonicalize()
             .context("resolve owned snapshot root")?;
-        let root = owned_root.join(&context.project_relative);
         let mut results = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(suite.timeout_seconds);
         probe_requirements(
@@ -144,131 +229,16 @@ impl Backend for NativeBackend {
             deadline,
         )?;
         for (index, command) in suite.commands.iter().enumerate() {
-            let outcome = (|| -> Result<ExecutionResult> {
-                let mut argv = command.argv.clone();
-                let program = argv[0].rsplit(['/', '\\']).next().unwrap_or_default();
-                let cargo = program.eq_ignore_ascii_case("cargo") || program.eq_ignore_ascii_case("cargo.exe");
-                if cargo {
-                    let option_end = argv.iter().position(|arg| arg == "--").unwrap_or(argv.len());
-                    let options = &argv[..option_end];
-                    ensure!(
-                        !options.iter().any(|arg| [
-                            "--target-dir",
-                            "--build-dir",
-                            "--artifact-dir",
-                            "--out-dir",
-                            "--config"
-                        ]
-                        .iter()
-                        .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))),
-                        "suite {} must not redirect Cargo output or configuration",
-                        suite.id
-                    );
-                    for (position, argument) in options.iter().enumerate() {
-                        let manifest = if argument == "--manifest-path" {
-                            Some(
-                                options
-                                    .get(position + 1)
-                                    .context("--manifest-path requires a relative path")?
-                                    .as_str(),
-                            )
-                        } else {
-                            argument.strip_prefix("--manifest-path=")
-                        };
-                        if let Some(manifest) = manifest {
-                            let path = Path::new(manifest);
-                            ensure!(
-                                !path.is_absolute()
-                                    && !manifest.contains('\\')
-                                    && !manifest.contains(':')
-                                    && !path.components().any(|part| matches!(
-                                        part,
-                                        Component::ParentDir | Component::Prefix(_) | Component::RootDir
-                                    )),
-                                "manifest path must remain relative to the snapshot"
-                            );
-                            let resolved = root
-                                .join(&command.cwd)
-                                .join(path)
-                                .canonicalize()
-                                .context("resolve snapshot manifest")?;
-                            ensure!(resolved.starts_with(&owned_root), "manifest path escapes the snapshot");
-                        }
-                    }
-                    if let Some(target) = &suite.target {
-                        let mut actual = None;
-                        for (position, argument) in options.iter().enumerate() {
-                            let value = if argument == "--target" {
-                                Some(
-                                    options
-                                        .get(position + 1)
-                                        .context("--target requires a target triple")?
-                                        .as_str(),
-                                )
-                            } else {
-                                argument.strip_prefix("--target=")
-                            };
-                            if let Some(value) = value {
-                                ensure!(actual.is_none(), "duplicate Cargo --target arguments");
-                                actual = Some(value);
-                                ensure!(
-                                    value == target,
-                                    "Cargo --target {value} differs from suite target {target}"
-                                );
-                            }
-                        }
-                        if actual.is_none()
-                            && argv
-                                .get(1)
-                                .is_some_and(|verb| matches!(verb.as_str(), "check" | "build" | "test"))
-                        {
-                            argv.splice(option_end..option_end, ["--target".to_owned(), target.clone()]);
-                        }
-                    }
-                    argv[0] = self.settings.cargo.clone();
-                    let position = argv.iter().position(|arg| arg == "--").unwrap_or(argv.len());
-                    argv.splice(
-                        position..position,
-                        [
-                            "--target-dir".to_owned(),
-                            context.host_run_dir.join("target").to_string_lossy().into_owned(),
-                        ],
-                    );
-                }
-                let cwd = root
-                    .join(&command.cwd)
-                    .canonicalize()
-                    .context("resolve snapshot command cwd")?;
-                ensure!(cwd.starts_with(&owned_root), "command cwd escaped snapshot");
-                let mut env = BTreeMap::from([
-                    (
-                        OsString::from("CARGO_TARGET_DIR"),
-                        context.host_run_dir.join("target").into_os_string(),
-                    ),
-                    (
-                        OsString::from("CARGO_BUILD_BUILD_DIR"),
-                        context.host_run_dir.join("target/build").into_os_string(),
-                    ),
-                    (OsString::from("RUSTUP_TOOLCHAIN"), OsString::from(&context.toolchain)),
-                    (OsString::from("RUSTUP_AUTO_INSTALL"), OsString::from("0")),
-                ]);
-                for key in ["TMPDIR", "TEMP", "TMP"] {
-                    env.insert(OsString::from(key), context.host_run_dir.join("tmp").into_os_string());
-                }
-                let log_stem = format!("command-{index}");
-                process::run(
-                    &ProcessSpec {
-                        argv,
-                        cwd,
-                        env,
-                        timeout: deadline.saturating_duration_since(Instant::now()),
-                        stdout: context.report_dir.join(format!("{log_stem}.stdout.log")),
-                        stderr: context.report_dir.join(format!("{log_stem}.stderr.log")),
-                    },
-                    cancelled(),
-                )
-            })();
-            let result = outcome.map_err(|error| crate::report::with_completed_results(error, &results))?;
+            let result = internal::run_command(
+                command,
+                suite,
+                context,
+                &owned_root,
+                &self.settings.cargo,
+                index,
+                deadline,
+            )
+            .map_err(|error| with_completed_results(error, &results))?;
             let stop = result.exit_code != Some(0) || result.cancelled || result.timed_out;
             results.push(result);
             if stop {
@@ -278,55 +248,65 @@ impl Backend for NativeBackend {
         Ok(results)
     }
 
+    /// Returns an empty report because native execution owns no guest
+    /// resources.
+    ///
+    /// # Parameters
+    ///
+    /// * `_context` - Session context unused because no guest artifacts are
+    ///   owned.
+    ///
+    /// # Returns
+    ///
+    /// An empty cleanup report.
+    #[inline]
     fn cleanup(&mut self, _context: &SessionContext) -> Result<CleanupReport> {
         Ok(CleanupReport::default())
     }
+
+    /// Stops the native backend; its commands have already completed
+    /// synchronously.
+    ///
+    /// # Returns
+    ///
+    /// Success after all synchronous commands have finished.
+    #[inline]
     fn stop(&mut self) -> Result<()> {
         Ok(())
     }
 }
 
+/// Validates declared host requirements and performs their filesystem or
+/// process probes.
+///
+/// # Parameters
+///
+/// * `suite` - Suite declaring the requirements to check in order.
+/// * `context` - Session paths and toolchain used by the probes.
+/// * `environment` - Probed host filesystem and target used to validate
+///   requirements.
+/// * `deadline` - Suite deadline used to bound process probes.
+///
+/// # Returns
+///
+/// Success when every requirement passes or none are declared.
+///
+/// # Errors
+///
+/// Returns an error for an unknown or unmet requirement, or if a probe cannot
+/// create its workspace or complete successfully.
 fn probe_requirements(
     suite: &SuiteSpec,
     context: &SessionContext,
     environment: &EnvironmentInfo,
     deadline: Instant,
 ) -> Result<()> {
-    for requirement in &suite.requirements {
-        ensure!(
-            [
-                "native-shell",
-                "writable-tmpdir",
-                "ntfs",
-                "msvc",
-                "symlink",
-                "symlinks",
-                "long-path",
-                "long-paths"
-            ]
-            .contains(&requirement.as_str()),
-            "unknown native requirement: {requirement}"
-        );
-        if requirement == "ntfs" {
-            ensure!(
-                environment.filesystem.to_ascii_lowercase().starts_with("ntfs"),
-                "suite requires ntfs; actual filesystem: {}",
-                environment.filesystem
-            );
-        }
-        if requirement == "msvc" {
-            ensure!(
-                cfg!(windows) && environment.target.ends_with("-msvc"),
-                "suite requires msvc; actual native target: {}",
-                environment.target
-            );
-        }
-    }
+    internal::validate_requirements(suite, environment)?;
     if suite.requirements.is_empty() {
         return Ok(());
     }
     let temporary = context.host_run_dir.join("tmp");
-    let parent = crate::run_store::secure_dir(&temporary, false)?;
+    let parent = secure_dir(&temporary, false)?;
     let root = loop {
         let name = format!(
             "requirements-{}-{}",
@@ -335,7 +315,7 @@ fn probe_requirements(
         );
         match parent.create_dir(&name) {
             Ok(()) => break temporary.join(name),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error).context("create owned requirement probe directory"),
         }
     };
@@ -343,43 +323,9 @@ fn probe_requirements(
         let label = format!("requirement-{index}-{requirement}");
         match requirement.as_str() {
             "ntfs" => {}
-            "writable-tmpdir" => {
-                let source = root.join(format!("writable-{index}"));
-                let destination = source.with_extension("renamed");
-                fs::write(&source, b"native temporary filesystem probe").context("suite requires writable-tmpdir")?;
-                fs::rename(&source, &destination).context("suite requires writable temporary rename")?;
-                ensure!(
-                    fs::read(&destination)? == b"native temporary filesystem probe",
-                    "writable-tmpdir probe roundtrip failed"
-                );
-            }
-            "symlink" | "symlinks" => {
-                let source = root.join(format!("symlink-target-{index}"));
-                let link = root.join(format!("symlink-{index}"));
-                fs::write(&source, b"symlink capability probe")?;
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&source, &link).context("suite requires symlinks")?;
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(&source, &link)
-                    .context("suite requires symlinks; enable the required Windows privilege")?;
-                ensure!(
-                    fs::read(&link)? == b"symlink capability probe",
-                    "symlink capability probe failed"
-                );
-            }
-            "long-path" | "long-paths" => {
-                let mut long = root.join(format!("long-path-{index}"));
-                for _ in 0..5 {
-                    long.push("long-path-component-".repeat(4));
-                }
-                fs::create_dir_all(&long).context("suite requires long-paths")?;
-                let file = long.join("probe.txt");
-                fs::write(&file, b"long path capability probe").context("suite requires long-path file writes")?;
-                ensure!(
-                    fs::read(file)? == b"long path capability probe",
-                    "long-path capability probe failed"
-                );
-            }
+            "writable-tmpdir" => internal::probe_writable_tmpdir(&root, index)?,
+            "symlink" | "symlinks" => internal::probe_symlink(&root, index)?,
+            "long-path" | "long-paths" => internal::probe_long_path(&root, index)?,
             "msvc" => {
                 let source = root.join("msvc-probe.rs");
                 fs::write(&source, "fn main() {}\n")?;
@@ -404,6 +350,22 @@ fn probe_requirements(
     Ok(())
 }
 
+/// Builds a bounded process specification for a native requirement probe.
+///
+/// # Parameters
+///
+/// * `context` - Session toolchain, temporary directory, and report directory.
+/// * `root` - Working directory for the probe.
+/// * `label` - Stem of the probe's stdout and stderr log names.
+/// * `argv` - Owned executable name and arguments transferred to the
+///   specification.
+/// * `deadline` - Suite deadline from which the remaining process budget is
+///   calculated.
+///
+/// # Returns
+///
+/// A process specification with a timeout capped at 30 seconds.
+#[must_use]
 fn requirement_spec(
     context: &SessionContext,
     root: &Path,
@@ -430,6 +392,22 @@ fn requirement_spec(
     }
 }
 
+/// Rejects a requirement probe that was canceled, timed out, or exited
+/// unsuccessfully.
+///
+/// # Parameters
+///
+/// * `result` - Completed probe outcome, including the stderr log path.
+/// * `requirement` - Requirement name used in diagnostics.
+///
+/// # Returns
+///
+/// Success for an uncanceled probe that exited with code zero before timeout.
+///
+/// # Errors
+///
+/// Returns an error on cancellation, timeout, or a missing or nonzero exit
+/// code.
 fn ensure_requirement_process(result: ExecutionResult, requirement: &str) -> Result<()> {
     ensure!(!result.cancelled, "requirement {requirement} probe canceled");
     ensure!(!result.timed_out, "requirement {requirement} probe timed out");
@@ -442,6 +420,23 @@ fn ensure_requirement_process(result: ExecutionResult, requirement: &str) -> Res
     Ok(())
 }
 
+/// Verifies that the host's native command shell can run a trivial command.
+///
+/// # Parameters
+///
+/// * `context` - Session paths and toolchain used to launch the probe.
+/// * `root` - Working directory for the shell process.
+/// * `label` - Stem of the probe's stdout and stderr log names.
+/// * `deadline` - Suite deadline used to bound the shell process.
+///
+/// # Returns
+///
+/// Success when the shell runs the command and exits with code zero.
+///
+/// # Errors
+///
+/// Returns an error on an unsupported host, an invalid Windows system root,
+/// or a shell launch or execution failure.
 fn probe_native_shell(context: &SessionContext, root: &Path, label: &str, deadline: Instant) -> Result<()> {
     #[cfg(unix)]
     let result = process::run(
@@ -476,15 +471,20 @@ fn probe_native_shell(context: &SessionContext, root: &Path, label: &str, deadli
     #[cfg(any(unix, windows))]
     return ensure_requirement_process(result, "native-shell");
     #[cfg(not(any(unix, windows)))]
-    anyhow::bail!("native-shell is unsupported on this host")
+    bail!("native-shell is unsupported on this host")
 }
 
+/// Returns the operating system name, release, and machine reported by `uname`.
+///
+/// # Returns
+///
+/// The host description, or an unavailability message if `uname` fails.
 #[cfg(unix)]
+#[must_use]
 fn operating_system_version() -> String {
-    use std::ffi::CStr;
-    let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    let mut name = MaybeUninit::<utsname>::uninit();
     // SAFETY: uname initializes the complete, correctly aligned utsname on success.
-    if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+    if unsafe { uname(name.as_mut_ptr()) } != 0 {
         return format!(
             "{}: version unavailable ({})",
             std::env::consts::OS,
@@ -504,36 +504,61 @@ fn operating_system_version() -> String {
     }
 }
 
+/// Returns the version text reported by the Windows command shell when
+/// available.
+///
+/// # Returns
+///
+/// The shell's trimmed version output, or a fixed unavailability message.
 #[cfg(windows)]
+#[must_use]
 fn operating_system_version() -> String {
     let command = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
         .map(|root| root.join("System32/cmd.exe"));
-    if let Some(command) = command {
-        if let Ok(output) = Command::new(command).args(["/d", "/c", "ver"]).output() {
-            if output.status.success() {
-                return String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            }
-        }
+    if let Some(command) = command
+        && let Ok(output) = Command::new(command).args(["/d", "/c", "ver"]).output()
+        && output.status.success()
+    {
+        return String::from_utf8_lossy(&output.stdout).trim().to_owned();
     }
     "windows: version unavailable".to_owned()
 }
 
+/// Reports that this host's operating system version is unavailable.
+///
+/// # Returns
+///
+/// An unavailability message containing the operating system name.
 #[cfg(not(any(unix, windows)))]
+#[must_use]
 fn operating_system_version() -> String {
     format!("{}: version unavailable", std::env::consts::OS)
 }
 
+/// Identifies the filesystem containing `path` using the platform filesystem
+/// API.
+///
+/// # Parameters
+///
+/// * `path` - Existing path on the filesystem to identify.
+///
+/// # Returns
+///
+/// The filesystem type name on macOS, or a description containing the
+/// numeric filesystem type on Linux.
+///
+/// # Errors
+///
+/// Returns an error if the path contains a NUL byte or `statfs` fails.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn filesystem_name(path: &Path) -> Result<String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
     let path = CString::new(path.as_os_str().as_bytes()).context("filesystem probe path contains NUL")?;
-    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let mut info = MaybeUninit::<statfs>::uninit();
     // SAFETY: statfs receives a valid C path and an aligned output allocation.
     ensure!(
-        unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } == 0,
+        unsafe { statfs(path.as_ptr(), info.as_mut_ptr()) } == 0,
         "statfs failed: {}",
         std::io::Error::last_os_error()
     );
@@ -559,18 +584,28 @@ fn filesystem_name(path: &Path) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: Darwin statfs guarantees a NUL-terminated f_fstypename.
-        Ok(unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) }
+        Ok(unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }
             .to_string_lossy()
             .into_owned())
     }
 }
 
+/// Identifies the Windows volume filesystem containing `path`.
+///
+/// # Parameters
+///
+/// * `path` - Path used to identify the enclosing Windows volume.
+///
+/// # Returns
+///
+/// The filesystem name reported by the volume.
+///
+/// # Errors
+///
+/// Returns an error if Windows cannot resolve the volume or query its
+/// filesystem.
 #[cfg(windows)]
 fn filesystem_name(path: &Path) -> Result<String> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
-    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut volume = vec![0u16; 32768];
     // SAFETY: Windows receives initialized, bounded UTF-16 buffers and valid
@@ -606,6 +641,15 @@ fn filesystem_name(path: &Path) -> Result<String> {
     Ok(String::from_utf16_lossy(&filesystem[..length]))
 }
 
+/// Reports that filesystem identification is unavailable on this host.
+///
+/// # Parameters
+///
+/// * `_path` - Path accepted for parity with supported platforms. It is unused.
+///
+/// # Returns
+///
+/// A successful result containing a fixed unavailability message.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn filesystem_name(_path: &Path) -> Result<String> {
     Ok("unavailable on this host".to_owned())

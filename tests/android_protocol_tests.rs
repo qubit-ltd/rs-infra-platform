@@ -7,10 +7,7 @@
 // =============================================================================
 //! Android runner contracts exercised through the installed command boundary.
 
-use std::fs;
 use std::process::Command;
-
-use tempfile::tempdir;
 
 #[test]
 fn test_runner_requires_private_context() {
@@ -30,7 +27,11 @@ fn test_runner_requires_private_context() {
 #[cfg(unix)]
 #[test]
 fn test_runner_rejects_public_context_before_using_adb() {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::tempdir;
+
     let root = tempdir().expect("create context directory");
     let path = root.path().join("context.json");
     fs::write(&path, b"{}").expect("write context");
@@ -68,7 +69,19 @@ mod protocol {
             .get_or_init(|| {
                 let root = tempdir().expect("supervisor build root");
                 let source = root.path().join("supervisor.rs");
-                fs::write(&source, include_str!("../src/android_device.rs")).expect("write embedded supervisor");
+                fs::write(
+                    &source,
+                    concat!(
+                        include_str!("../src/android_device.rs"),
+                        "\n",
+                        include_str!("../src/android_device/internal/group_guard.rs"),
+                        "\n",
+                        include_str!("../src/android_device/internal/sig_info.rs"),
+                        "\n",
+                        include_str!("../src/android_device/internal/r_limit.rs"),
+                    ),
+                )
+                .expect("write embedded supervisor");
                 let binary = root.path().join("supervisor");
                 let status = Command::new("rustc")
                     .args(["--edition=2024", "--cfg", "supervisor_host_test", "-O"])

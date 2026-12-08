@@ -27,206 +27,40 @@ use cap_fs_ext::FollowSymlinks;
 use cap_fs_ext::OpenOptionsFollowExt;
 use cap_std::fs::Dir;
 use cap_std::fs::OpenOptions;
-use serde::Deserialize;
-use serde::Serialize;
 
-use crate::lease::FileIdentity;
-use crate::lease::Lease;
-use crate::model::CleanupPolicy;
 use crate::model::RunId;
-use crate::process_identity::boot_id;
-use crate::process_identity::host_id;
-use crate::process_identity::process_start;
 
+mod environment_lease;
+mod record;
+mod run_state;
+mod store;
+
+pub(crate) use self::environment_lease::EnvironmentLease;
+pub(crate) use self::record::RunRecord;
+pub(crate) use self::run_state::RunState;
+pub(crate) use self::store::RunStore;
+
+/// File name of the ownership marker stored beside disposable run artifacts.
 pub(crate) const OWNER_MARKER: &str = ".rs-infra-platform-owner";
+/// File name of the marker that identifies an initialized state store.
 const STORE_MARKER: &str = ".rs-infra-platform-store";
+/// Serialized version expected in the state-store marker file.
 const STORE_VERSION: &str = "rs-infra-platform-store-v1\n";
+/// Process-local counter that prevents identifier collisions within one
+/// process.
 static NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// Persistent states survive process crashes and retain explicit opt-out runs.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum RunState {
-    Active,
-    Finalizing,
-    Retained,
-    CleanupPending,
-    Cleaned,
-}
-
-/// Durable ownership information for a run-scoped execution environment.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct EnvironmentLease {
-    pub(crate) key: String,
-    pub(crate) owned: bool,
-    pub(crate) stopped: bool,
-}
-
-/// The live value owns the run lease; serialized records never contain a live
-/// lock.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RunRecord {
-    pub(crate) run_id: RunId,
-    pub(crate) owner: String,
-    pub(crate) host_id: Option<String>,
-    pub(crate) boot_id: Option<String>,
-    pub(crate) pid: u32,
-    pub(crate) process_start: Option<String>,
-    pub(crate) heartbeat_unix_ms: u64,
-    pub(crate) policy: CleanupPolicy,
-    pub(crate) state: RunState,
-    pub(crate) environments: Vec<EnvironmentLease>,
-    pub(crate) snapshot_manifest: Vec<PathBuf>,
-    pub(crate) pending_guest: Vec<PathBuf>,
-    #[serde(default)]
-    pub(crate) cleanup_directory_identity: Option<FileIdentity>,
-    #[serde(default)]
-    pub(crate) marker_removal_pending: bool,
-    #[serde(skip)]
-    pub(crate) root: PathBuf,
-    #[serde(skip)]
-    pub(crate) lease: Option<Lease>,
-}
-
-/// Opens and allocates a tool-owned user state store.
-pub(crate) struct RunStore;
-
-impl RunStore {
-    /// Initializes a marked store without allocating a run or acquiring its run
-    /// lease. Rejects symlinked roots and unmarked nonempty directories,
-    /// like `create`.
-    pub(crate) fn initialize(root: &Path) -> Result<()> {
-        let directory = secure_dir(root, true)?;
-        initialize(&directory)?;
-        for name in ["records", "runs", "reports", "locks"] {
-            create_child(&directory, name)?;
-        }
-        Ok(())
-    }
-
-    /// Creates a marked run, durable record, separate report directory, and
-    /// live lease. Rejects symlinked state paths, unsafe roots, and
-    /// unmarked nonempty directories.
-    pub(crate) fn create(root: &Path, policy: CleanupPolicy) -> Result<RunRecord> {
-        Self::initialize(root)?;
-        let directory = open_store(root)?;
-        let root = std::path::absolute(root)?;
-        let run_id = RunId(unique_id());
-        let lease = Lease::acquire(&root, &format!("run:{}", run_id.0))?;
-        let owner = format!("rs-infra-platform-v1:{}:{}", run_id.0, unique_id());
-        let runs = directory.open_dir_nofollow("runs")?;
-        runs.create_dir(&run_id.0)?;
-        let run = runs.open_dir_nofollow(&run_id.0)?;
-        let mut marker = run.open_with(OWNER_MARKER, OpenOptions::new().write(true).create_new(true))?;
-        marker.write_all(owner.as_bytes())?;
-        marker.sync_all()?;
-        let reports = directory.open_dir_nofollow("reports")?;
-        reports.create_dir(&run_id.0)?;
-        let record = RunRecord {
-            run_id,
-            owner,
-            host_id: host_id(),
-            boot_id: boot_id(),
-            pid: std::process::id(),
-            process_start: process_start(std::process::id()),
-            heartbeat_unix_ms: now_ms(),
-            policy,
-            state: RunState::Active,
-            environments: Vec::new(),
-            snapshot_manifest: Vec::new(),
-            pending_guest: Vec::new(),
-            cleanup_directory_identity: None,
-            marker_removal_pending: false,
-            root,
-            lease: Some(lease),
-        };
-        record.persist()?;
-        Ok(record)
-    }
-
-    /// Loads a validated record without acquiring its lease or mutating the
-    /// store. Returns an error for unregistered IDs, mismatched records, or
-    /// unsafe store paths.
-    pub(crate) fn load(root: &Path, id: &RunId) -> Result<RunRecord> {
-        validate_run_id(id)?;
-        let directory = open_store(root)?;
-        let records = directory.open_dir_nofollow("records")?;
-        let bytes = read_nofollow(&records, &format!("{}.json", id.0))?;
-        let mut record: RunRecord = serde_json::from_slice(&bytes).context("parse durable run record")?;
-        ensure!(record.run_id == *id, "run record ID does not match its registration");
-        ensure!(
-            record.owner.starts_with(&format!("rs-infra-platform-v1:{}:", id.0)),
-            "invalid ownership registration"
-        );
-        record.root = std::path::absolute(root)?;
-        Ok(record)
-    }
-}
-
-impl RunRecord {
-    /// Reports whether this machine owns the registration's stable host
-    /// identity.
-    pub(crate) fn is_local_host(&self) -> bool {
-        self.host_id.is_some() && self.host_id == host_id()
-    }
-
-    /// Returns this run's disposable host directory; no recorded guest path is
-    /// used.
-    pub(crate) fn run_dir(&self) -> PathBuf {
-        self.root.join("runs").join(&self.run_id.0)
-    }
-
-    /// Returns the durable report directory, which cleanup preserves.
-    pub(crate) fn report_dir(&self) -> PathBuf {
-        self.root.join("reports").join(&self.run_id.0)
-    }
-
-    /// Atomically replaces the JSON record after syncing its complete temporary
-    /// file. Returns errors for unsafe stores, invalid IDs, serialization,
-    /// or filesystem failures.
-    pub(crate) fn persist(&self) -> Result<()> {
-        validate_run_id(&self.run_id)?;
-        if let Some(lease) = &self.lease {
-            lease.require_run(&self.run_id.0)?;
-        }
-        let directory = open_store(&self.root)?;
-        let records = directory.open_dir_nofollow("records")?;
-        let temporary = format!("{}.{}.tmp", self.run_id.0, unique_id());
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let mut file = records.open_with(&temporary, OpenOptions::new().write(true).create_new(true))?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        records.rename(&temporary, &records, format!("{}.json", self.run_id.0))?;
-        #[cfg(unix)]
-        records.open(".")?.sync_all()?;
-        Ok(())
-    }
-
-    /// Persists a fresh heartbeat; IO failures leave the prior complete record
-    /// readable.
-    pub(crate) fn heartbeat(&mut self) -> Result<()> {
-        self.heartbeat_unix_ms = now_ms();
-        self.persist()
-    }
-
-    /// Returns `Some(false)` only when this host can establish the original
-    /// process is dead. Foreign-host or unsupported process identity
-    /// returns `None` and recovery skips it.
-    pub(crate) fn owner_alive(&self) -> Option<bool> {
-        crate::process_identity::owner_alive(
-            self.host_id.as_deref(),
-            self.boot_id.as_deref(),
-            self.pid,
-            self.process_start.as_deref(),
-        )
-    }
-}
 
 /// Rejects separators, traversal, and values outside the generated run-ID
 /// alphabet.
+///
+/// # Parameters
+///
+/// * `id` is the identifier whose path-safe encoding is checked.
+///
+/// # Errors
+///
+/// Returns an error when the ID is empty, too long, or contains a character
+/// outside the accepted hexadecimal and hyphen alphabet.
 pub(crate) fn validate_run_id(id: &RunId) -> Result<()> {
     ensure!(
         !id.0.is_empty() && id.0.len() <= 128 && id.0.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'),
@@ -238,6 +72,20 @@ pub(crate) fn validate_run_id(id: &RunId) -> Result<()> {
 /// Opens each directory component with no-follow semantics and retains its
 /// handle. Rejects filesystem roots, parent traversal, symlinks, and
 /// non-directory components.
+///
+/// # Parameters
+///
+/// * `path` is the directory path to open.
+/// * `create` enables creation of missing path components.
+///
+/// # Errors
+///
+/// Returns an error when the path contains unsafe components or cannot be
+/// opened as a directory.
+///
+/// # Returns
+///
+/// The securely opened directory handle.
 pub(crate) fn secure_dir(path: &Path, create: bool) -> Result<Dir> {
     let absolute = std::path::absolute(path)?;
     let mut anchor = PathBuf::new();
@@ -270,6 +118,19 @@ pub(crate) fn secure_dir(path: &Path, create: bool) -> Result<Dir> {
 
 /// Opens only a marked store; does not adopt unmarked directories during
 /// cleanup.
+///
+/// # Parameters
+///
+/// * `root` is the store root whose marker must be validated.
+///
+/// # Errors
+///
+/// Returns an error when the root is unsafe or its store marker is missing or
+/// invalid.
+///
+/// # Returns
+///
+/// The validated store directory handle.
 pub(crate) fn open_store(root: &Path) -> Result<Dir> {
     let directory = secure_dir(root, false)?;
     ensure!(
@@ -281,6 +142,20 @@ pub(crate) fn open_store(root: &Path) -> Result<Dir> {
 
 /// Reads an ordinary file relative to an already validated parent without
 /// following links.
+///
+/// # Parameters
+///
+/// * `directory` is the validated parent directory.
+/// * `name` is the ordinary file name to read.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be safely opened or read as a regular
+/// file.
+///
+/// # Returns
+///
+/// The complete contents of the regular file.
 pub(crate) fn read_nofollow(directory: &Dir, name: &str) -> Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
@@ -291,6 +166,17 @@ pub(crate) fn read_nofollow(directory: &Dir, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Creates or validates the store marker without adopting nonempty directories.
+///
+/// # Parameters
+///
+/// * `directory` is the securely opened store directory whose marker is
+///   checked.
+///
+/// # Errors
+///
+/// Returns an error when the existing marker is invalid or the directory cannot
+/// be safely initialized.
 fn initialize(directory: &Dir) -> Result<()> {
     match directory.symlink_metadata(STORE_MARKER) {
         Ok(_) => ensure!(
@@ -311,6 +197,16 @@ fn initialize(directory: &Dir) -> Result<()> {
     Ok(())
 }
 
+/// Creates a child directory if needed and verifies it can be opened safely.
+///
+/// # Parameters
+///
+/// * `directory` is the securely opened parent directory.
+/// * `name` is the child directory name to create or validate.
+///
+/// # Errors
+///
+/// Returns an error when the directory cannot be created or opened safely.
 fn create_child(directory: &Dir, name: &str) -> Result<()> {
     match directory.create_dir(name) {
         Ok(()) => {}
@@ -321,6 +217,8 @@ fn create_child(directory: &Dir, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Generates a process-local unique identifier from time, PID, and an atomic
+/// nonce.
 fn unique_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -333,6 +231,7 @@ fn unique_id() -> String {
     )
 }
 
+/// Returns the current Unix timestamp in milliseconds, saturating on overflow.
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -340,24 +239,4 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RunStore;
-    use crate::model::CleanupPolicy;
-
-    #[test]
-    fn test_create_separates_records_reports_and_artifacts() {
-        let root = tempfile::tempdir().expect("store fixture");
-        let run = RunStore::create(root.path(), CleanupPolicy::Enabled).expect("create run");
-        assert!(run.run_dir().join(".rs-infra-platform-owner").is_file());
-        assert!(run.report_dir().is_dir());
-        assert!(
-            root.path()
-                .join("records")
-                .join(format!("{}.json", run.run_id.0))
-                .is_file()
-        );
-    }
 }

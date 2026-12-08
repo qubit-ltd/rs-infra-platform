@@ -8,8 +8,14 @@
 //! Coordinates probes, owned snapshots, backend finalization and durable
 //! reports.
 
+use std::env;
 use std::fs;
+use std::io::Write;
+use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
+use std::path::absolute;
+use std::process;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -17,8 +23,10 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use anyhow::Result;
-use anyhow::bail;
+use anyhow::anyhow;
 use anyhow::ensure;
+use cap_fs_ext::DirExt;
+use cap_std::fs::OpenOptions;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -26,14 +34,13 @@ use crate::backend::Backend;
 use crate::backend::native::NativeBackend;
 use crate::cleanup;
 use crate::config::ProjectConfig;
+use crate::executor::internal::unavailable_backend::UnavailableBackend;
 use crate::host_config::HostConfig;
 use crate::lease::Lease;
 use crate::model::Capability;
 use crate::model::CleanupPolicy;
 use crate::model::CleanupReport;
 use crate::model::CommandKind;
-use crate::model::EnvironmentInfo;
-use crate::model::ExecutionResult;
 use crate::model::Platform;
 use crate::model::SessionContext;
 use crate::model::SuiteSpec;
@@ -51,47 +58,72 @@ static STOP_NONCE: AtomicU64 = AtomicU64::new(0);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static SIGNALS: OnceLock<Result<(), String>> = OnceLock::new();
 
-#[derive(Debug, Default)]
-pub(crate) struct Selection {
-    pub(crate) platforms: Vec<Platform>,
-    pub(crate) suites: Vec<String>,
-    pub(crate) required: Vec<Platform>,
-    pub(crate) cleanup: Option<bool>,
-}
-
-pub(crate) type BackendFactory = fn(Platform, Route, &HostConfig) -> Result<Box<dyn Backend>>;
+mod backend_factory;
+mod internal;
+mod selection;
+pub(crate) use self::backend_factory::BackendFactory;
+pub(crate) use self::selection::Selection;
 
 /// Shares the coordinator cancellation state with bounded backend processes.
+///
+/// # Returns
+///
+/// Returns the process-wide cancellation flag shared by coordinator and backend
+/// code.
+#[must_use]
+#[inline]
 pub(crate) fn cancelled() -> &'static AtomicBool {
     &CANCELLED
 }
 
 /// Installs graceful first-signal cancellation and immediate second-signal
-/// exit. Returns handler-registration failures before any execution environment
-/// starts.
+/// exit.
+///
+/// # Returns
+///
+/// Returns `Ok(())` after installing the handler, or an error when handler
+/// registration fails before any execution environment starts.
+///
+/// # Errors
+///
+/// Returns an error when the process-wide signal handler cannot be registered.
 pub(crate) fn install_signals() -> Result<()> {
     let result = SIGNALS.get_or_init(|| {
         ctrlc::set_handler(|| {
             if CANCELLED.swap(true, Ordering::SeqCst) {
-                std::process::exit(130);
+                process::exit(130);
             }
         })
         .map_err(|error| error.to_string())
     });
     result
         .as_ref()
-        .map_err(|error| anyhow::anyhow!("install cancellation handlers: {error}"))?;
+        .map_err(|error| anyhow!("install cancellation handlers: {error}"))?;
     Ok(())
 }
 
 /// Creates the backend selected by the host routing matrix without starting it.
 /// Machine-specific backend constructors validate their own settings.
+///
+/// # Parameters
+///
+/// * `platform` selects the execution platform.
+/// * `route` selects the host-specific backend implementation.
+/// * `settings` supplies the validated host configuration.
+///
+/// # Returns
+///
+/// Returns the backend implementation selected by `route`.
+///
+/// # Errors
+///
+/// Returns an error when the selected backend cannot be configured.
 pub(crate) fn backend_for(platform: Platform, route: Route, settings: &HostConfig) -> Result<Box<dyn Backend>> {
     match route {
         Route::Native => Ok(Box::new(NativeBackend::new(settings.native.clone()))),
-        Route::Unsupported => Ok(Box::new(UnavailableBackend {
-            capability: Capability::Unsupported(format!("{platform} is unsupported on this host")),
-        })),
+        Route::Unsupported => Ok(Box::new(UnavailableBackend::new(Capability::Unsupported(format!(
+            "{platform} is unsupported on this host"
+        ))))),
         Route::WindowsVm => Ok(Box::new(crate::backend::windows::WindowsBackend::from_table(
             settings.windows.as_ref(),
         )?)),
@@ -105,6 +137,22 @@ pub(crate) fn backend_for(platform: Platform, route: Route, settings: &HostConfi
 /// finalization. Configuration and store allocation errors return `Err`;
 /// execution and cleanup failures are preserved together in a persisted
 /// unsuccessful summary.
+///
+/// # Parameters
+///
+/// * `project` is the project root used to load configuration and create
+///   snapshots.
+/// * `selection` contains the requested suites, platforms, requirements, and
+///   cleanup override.
+///
+/// # Returns
+///
+/// Returns the persisted summary of the completed run.
+///
+/// # Errors
+///
+/// Returns an error when configuration, planning, storage allocation, or report
+/// setup fails.
 pub(crate) fn execute_project(project: &Path, selection: &Selection) -> Result<RunSummary> {
     execute_project_with_factory(project, selection, backend_for)
 }
@@ -112,6 +160,23 @@ pub(crate) fn execute_project(project: &Path, selection: &Selection) -> Result<R
 /// Executes a run with the registered backend constructor and identical
 /// finalization. A constructor or probe error affects its suite while
 /// independent suites continue.
+///
+/// # Parameters
+///
+/// * `project` is the project root used to load configuration and create
+///   snapshots.
+/// * `selection` contains the requested suites, platforms, requirements, and
+///   cleanup override.
+/// * `factory` constructs each selected backend without starting it.
+///
+/// # Returns
+///
+/// Returns the persisted summary of the completed run.
+///
+/// # Errors
+///
+/// Returns an error when configuration, planning, storage allocation, or report
+/// setup fails.
 pub(crate) fn execute_project_with_factory(
     project: &Path,
     selection: &Selection,
@@ -167,7 +232,7 @@ pub(crate) fn execute_project_with_factory(
             })
             .collect();
         let environment = serde_json::to_string(&(
-            std::env::consts::ARCH,
+            env::consts::ARCH,
             plan.host,
             environments,
             &settings.native.cargo,
@@ -255,40 +320,8 @@ pub(crate) fn execute_project_with_factory(
                     continue;
                 }
             }
-            let preparation = (|| -> Result<SessionContext> {
-                ensure!(!cancelled().load(Ordering::SeqCst), "run canceled before suite startup");
-                if snapshot.is_none() {
-                    let created = Snapshot::create_with_data(project, &record.run_dir().join("snapshot"), &data)?;
-                    record.snapshot_manifest = created
-                        .entries
-                        .iter()
-                        .map(|entry| entry.relative_path.clone())
-                        .collect();
-                    record.persist()?;
-                    if let Some(reuse) = &reuse {
-                        reuse.save_snapshot(&record, &summary.report_dir, &created)?;
-                    } else {
-                        fs::write(
-                            summary.report_dir.join("snapshot.json"),
-                            serde_json::to_vec_pretty(&created)?,
-                        )?;
-                    }
-                    summary.snapshot_digest = Some(created.digest.clone());
-                    snapshot = Some(created);
-                }
-                let snapshot = snapshot.as_ref().context("snapshot preparation did not complete")?;
-                let report_dir = summary.report_dir.join(format!("entry-{index}"));
-                fs::create_dir_all(&report_dir)?;
-                Ok(SessionContext {
-                    run_id: record.run_id.clone(),
-                    host_run_dir: record.run_dir(),
-                    snapshot_root: snapshot.root.clone(),
-                    project_relative: snapshot.project_relative.clone(),
-                    report_dir,
-                    toolchain: shared_toolchain(project)?,
-                    cleanup: policy,
-                })
-            })();
+            let preparation =
+                prepare_session_context(project, &data, index, &mut record, &mut snapshot, &reuse, &mut summary);
             let context = match preparation {
                 Ok(context) => context,
                 Err(error) => {
@@ -364,6 +397,29 @@ pub(crate) fn execute_project_with_factory(
             }
         }
     }
+    finalize_run(record, reuse, summary, policy)
+}
+
+/// Publishes run-level cleanup and the final durable summary after suite
+/// execution.
+///
+/// # Parameters
+///
+/// * `record` is the leased run record whose host resources are finalized.
+/// * `reuse` retains any shared snapshot allocation until final publication.
+/// * `summary` contains suite outcomes and receives run-level cleanup results.
+/// * `policy` determines whether artifacts are retained after cleanup.
+///
+/// # Returns
+///
+/// Returns the finalized summary after releasing the run lease and reuse
+/// allocation.
+fn finalize_run(
+    mut record: RunRecord,
+    reuse: Option<crate::reuse::ReuseLease>,
+    mut summary: RunSummary,
+    policy: CleanupPolicy,
+) -> Result<RunSummary> {
     summary.state = "finalizing".to_owned();
     if let Err(error) = summary.persist() {
         summary.errors.push(format!("pre-cleanup report: {error:#}"));
@@ -399,10 +455,93 @@ pub(crate) fn execute_project_with_factory(
     Ok(summary)
 }
 
+/// Ensures the run snapshot is durable and creates the report directory for one
+/// suite.
+///
+/// # Parameters
+///
+/// * `project` is the source root used to create the snapshot and resolve the
+///   toolchain.
+/// * `data` contains selected suite data files included in the snapshot.
+/// * `index` identifies the suite entry's report directory.
+/// * `record` supplies the cleanup policy and receives the snapshot manifest
+///   before snapshot publication.
+/// * `snapshot` receives the created snapshot when this is the first suite.
+/// * `reuse` publishes the snapshot through the retained-run allocation when
+///   present.
+/// * `summary` receives the snapshot digest and supplies the durable report
+///   directory.
+///
+/// # Returns
+///
+/// Returns the session context for backend startup.
+///
+/// # Errors
+///
+/// Returns an error when cancellation is active or snapshot, report, or
+/// toolchain setup fails.
+fn prepare_session_context(
+    project: &Path,
+    data: &[PathBuf],
+    index: usize,
+    record: &mut RunRecord,
+    snapshot: &mut Option<Snapshot>,
+    reuse: &Option<crate::reuse::ReuseLease>,
+    summary: &mut RunSummary,
+) -> Result<SessionContext> {
+    ensure!(!cancelled().load(Ordering::SeqCst), "run canceled before suite startup");
+    if snapshot.is_none() {
+        let created = Snapshot::create_with_data(project, &record.run_dir().join("snapshot"), data)?;
+        record.snapshot_manifest = created
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.clone())
+            .collect();
+        record.persist()?;
+        if let Some(reuse) = reuse {
+            reuse.save_snapshot(record, &summary.report_dir, &created)?;
+        } else {
+            fs::write(
+                summary.report_dir.join("snapshot.json"),
+                serde_json::to_vec_pretty(&created)?,
+            )?;
+        }
+        summary.snapshot_digest = Some(created.digest.clone());
+        *snapshot = Some(created);
+    }
+    let snapshot = snapshot.as_ref().context("snapshot preparation did not complete")?;
+    let report_dir = summary.report_dir.join(format!("entry-{index}"));
+    fs::create_dir_all(&report_dir)?;
+    Ok(SessionContext {
+        run_id: record.run_id.clone(),
+        host_run_dir: record.run_dir(),
+        snapshot_root: snapshot.root.clone(),
+        project_relative: snapshot.project_relative.clone(),
+        report_dir,
+        toolchain: shared_toolchain(project)?,
+        cleanup: record.policy,
+    })
+}
+
 /// Recovers a stopped registered run while holding the same lease through
 /// remote cleanup, owned host cleanup, and durable state publication. Retained
 /// runs need explicit selection; live or unverifiable active owners are
 /// rejected.
+///
+/// # Parameters
+///
+/// * `settings` provides storage and backend configuration for recovery.
+/// * `id` identifies the registered run to clean.
+/// * `explicit` allows cleanup of a retained run when set to `true`.
+///
+/// # Returns
+///
+/// Returns the cleanup report for the recovered run.
+///
+/// # Errors
+///
+/// Returns an error when ownership cannot be verified or cleanup state cannot
+/// be read or persisted.
 pub(crate) fn clean_registered_run(
     settings: &HostConfig,
     id: &crate::model::RunId,
@@ -426,12 +565,25 @@ pub(crate) fn clean_registered_run(
 /// Scans durable registrations and conservatively retries interrupted automatic
 /// runs. Live locks, retained runs, and unknown host identities are left
 /// untouched.
+///
+/// # Parameters
+///
+/// * `settings` provides the storage root and backend configuration used for
+///   recovery.
+///
+/// # Returns
+///
+/// Returns reports for each registered run that was recovered.
+///
+/// # Errors
+///
+/// Returns an error when the registration store or a selected run record cannot
+/// be read or updated.
 pub(crate) fn recover_registered_runs(settings: &HostConfig) -> Result<Vec<CleanupReport>> {
     if !settings.storage.root.exists() {
         return Ok(Vec::new());
     }
     let store = open_store(&settings.storage.root)?;
-    use cap_fs_ext::DirExt;
     let records = store.open_dir_nofollow("records")?;
     let mut reports = Vec::new();
     for entry in records.entries()? {
@@ -461,6 +613,22 @@ pub(crate) fn recover_registered_runs(settings: &HostConfig) -> Result<Vec<Clean
     Ok(reports)
 }
 
+/// Retries process and backend cleanup for an automatically cleaned run, then
+/// finalizes its host data.
+///
+/// # Parameters
+///
+/// * `settings` supplies backend recovery configuration.
+/// * `record` is the leased run record whose cleanup state is updated.
+///
+/// # Returns
+///
+/// Returns the cleanup report after retrying process and backend cleanup.
+///
+/// # Errors
+///
+/// Returns an error when recovery metadata cannot be read or durable state
+/// cannot be persisted.
 fn recover_record(settings: &HostConfig, record: &mut RunRecord) -> Result<CleanupReport> {
     record.policy = CleanupPolicy::Enabled;
     let mut report = retry_process_trees(record)?;
@@ -476,6 +644,21 @@ fn recover_record(settings: &HostConfig, record: &mut RunRecord) -> Result<Clean
     Ok(report)
 }
 
+/// Retries stop-only recovery for a retained run while preserving its files.
+///
+/// # Parameters
+///
+/// * `settings` supplies backend recovery configuration.
+/// * `record` is the leased retained run record whose cleanup state is updated.
+///
+/// # Returns
+///
+/// Returns the cleanup report while preserving retained run files.
+///
+/// # Errors
+///
+/// Returns an error when recovery metadata cannot be read or durable state
+/// cannot be persisted.
 fn recover_retained_record(settings: &HostConfig, record: &mut RunRecord) -> Result<CleanupReport> {
     let mut report = retry_process_trees(record)?;
     merge_cleanup(&mut report, recover_backend_reports(settings, record, true)?);
@@ -499,7 +682,22 @@ fn recover_retained_record(settings: &HostConfig, record: &mut RunRecord) -> Res
     Ok(report)
 }
 
-fn recovery_report_directories(record: &RunRecord) -> Result<Vec<std::path::PathBuf>> {
+/// Lists the run report directory and its validated numbered attempt
+/// directories.
+///
+/// # Parameters
+///
+/// * `record` supplies the canonical report directory associated with the run.
+///
+/// # Returns
+///
+/// Returns the canonical report directory and each validated attempt directory.
+///
+/// # Errors
+///
+/// Returns an error when the report directory cannot be securely opened or
+/// enumerated.
+fn recovery_report_directories(record: &RunRecord) -> Result<Vec<PathBuf>> {
     let mut reports = vec![record.report_dir()];
     let directory = crate::run_store::secure_dir(&record.report_dir(), false)?;
     for entry in directory.entries()? {
@@ -512,7 +710,6 @@ fn recovery_report_directories(record: &RunRecord) -> Result<Vec<std::path::Path
             .strip_prefix("attempt-")
             .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            use cap_fs_ext::DirExt;
             directory.open_dir_nofollow(name)?;
             reports.push(record.report_dir().join(name));
         }
@@ -520,6 +717,23 @@ fn recovery_report_directories(record: &RunRecord) -> Result<Vec<std::path::Path
     Ok(reports)
 }
 
+/// Retries backend recovery for each registered report directory.
+///
+/// # Parameters
+///
+/// * `settings` supplies backend recovery configuration.
+/// * `record` identifies the run and report directories to inspect.
+/// * `stop_only` limits recovery to stopping environments without guest
+///   cleanup.
+///
+/// # Returns
+///
+/// Returns collected backend cleanup failures and remaining report paths.
+///
+/// # Errors
+///
+/// Returns an error when report directory discovery fails; backend failures are
+/// collected in the report.
 fn recover_backend_reports(settings: &HostConfig, record: &RunRecord, stop_only: bool) -> Result<CleanupReport> {
     let mut report = CleanupReport::default();
     for report_dir in recovery_report_directories(record)? {
@@ -549,11 +763,24 @@ fn recover_backend_reports(settings: &HostConfig, record: &RunRecord, stop_only:
 /// Resolves cleanup before allocation, preserving CLI precedence over any
 /// invalid operating-system environment value, including a non-UTF8 value on
 /// Unix.
+///
+/// # Parameters
+///
+/// * `cli` is the optional command-line cleanup override.
+///
+/// # Returns
+///
+/// Returns the effective cleanup policy.
+///
+/// # Errors
+///
+/// Returns an error when the effective environment value is not valid UTF-8 or
+/// cannot be resolved.
 pub(crate) fn cleanup_policy(cli: Option<bool>) -> Result<CleanupPolicy> {
     if cli.is_some() {
         return CleanupPolicy::resolve(cli, None);
     }
-    let raw = std::env::var_os("RS_INFRA_PLATFORM_CLEANUP");
+    let raw = env::var_os("RS_INFRA_PLATFORM_CLEANUP");
     let value = raw
         .as_ref()
         .map(|value| {
@@ -565,6 +792,20 @@ pub(crate) fn cleanup_policy(cli: Option<bool>) -> Result<CleanupPolicy> {
     CleanupPolicy::resolve(None, value)
 }
 
+/// Persists a fail-closed process-tree lease when an execution error indicates
+/// stopping failed.
+///
+/// # Parameters
+///
+/// * `record` receives the owned process-tree lease before optional metadata is
+///   written.
+/// * `error` is inspected for process-stop failure identity.
+/// * `report_dir` is the directory where recovery metadata belongs.
+///
+/// # Errors
+///
+/// Returns an error when the guard or its recovery metadata cannot be durably
+/// recorded.
 fn preserve_unstopped_tree(record: &mut RunRecord, error: &anyhow::Error, report_dir: &Path) -> Result<()> {
     if !crate::process::tree_stop_failed(error) {
         return Ok(());
@@ -590,11 +831,10 @@ fn preserve_unstopped_tree(record: &mut RunRecord, error: &anyhow::Error, report
     // metadata IO.
     record.persist()?;
     if let Some(bytes) = bytes {
-        use std::io::Write;
         let directory = crate::run_store::secure_dir(report_dir, false)?;
         let mut file = directory.open_with(
             format!("process-stop-{number}.json"),
-            cap_std::fs::OpenOptions::new().write(true).create_new(true),
+            OpenOptions::new().write(true).create_new(true),
         )?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -604,6 +844,21 @@ fn preserve_unstopped_tree(record: &mut RunRecord, error: &anyhow::Error, report
     Ok(())
 }
 
+/// Retries termination for owned process trees that have not yet been confirmed
+/// stopped.
+///
+/// # Parameters
+///
+/// * `record` provides the process identities and receives updated stop state.
+///
+/// # Returns
+///
+/// Returns collected process-stop failures and remaining run paths.
+///
+/// # Errors
+///
+/// Returns an error when run metadata cannot be persisted; per-tree failures
+/// are collected in the report.
 fn retry_process_trees(record: &mut RunRecord) -> Result<CleanupReport> {
     let root = record.report_dir();
     let new_boot = record.is_local_host()
@@ -629,7 +884,7 @@ fn retry_process_trees(record: &mut RunRecord) -> Result<CleanupReport> {
             let path = Path::new(relative);
             ensure!(
                 path.components()
-                    .all(|component| matches!(component, std::path::Component::Normal(_))),
+                    .all(|component| matches!(component, Component::Normal(_))),
                 "invalid process identity relative path"
             );
             let name = path
@@ -670,10 +925,30 @@ fn retry_process_trees(record: &mut RunRecord) -> Result<CleanupReport> {
     Ok(report)
 }
 
+/// Encodes the SHA-256 digest of recovery metadata as lowercase hexadecimal.
+///
+/// # Parameters
+///
+/// * `bytes` is the serialized identity whose contents are registered.
+///
+/// # Returns
+///
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+#[must_use]
 fn identity_digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Reports whether an owned process-tree lease remains unconfirmed as stopped.
+///
+/// # Parameters
+///
+/// * `record` is the durable run state to inspect.
+///
+/// # Returns
+///
+/// Returns `true` when an owned process-tree lease is not confirmed stopped.
+#[must_use]
 fn has_unstopped_tree(record: &RunRecord) -> bool {
     record
         .environments
@@ -681,8 +956,24 @@ fn has_unstopped_tree(record: &RunRecord) -> bool {
         .any(|environment| environment.owned && !environment.stopped && environment.key.starts_with("process-tree:"))
 }
 
-fn resolved_storage_root(root: &Path) -> Result<std::path::PathBuf> {
-    let absolute = std::path::absolute(root)?;
+/// Resolves a possibly missing storage path through its nearest existing
+/// ancestor.
+///
+/// # Parameters
+///
+/// * `root` is the configured storage path to normalize.
+///
+/// # Returns
+///
+/// Returns the canonicalized storage root, including any not-yet-created
+/// suffix.
+///
+/// # Errors
+///
+/// Returns an error when the path has no usable ancestor or canonicalization
+/// fails.
+fn resolved_storage_root(root: &Path) -> Result<PathBuf> {
+    let absolute = absolute(root)?;
     let mut ancestor = absolute.as_path();
     while !ancestor.exists() {
         ancestor = ancestor.parent().context("storage root has no existing ancestor")?;
@@ -693,6 +984,13 @@ fn resolved_storage_root(root: &Path) -> Result<std::path::PathBuf> {
         .join(absolute.strip_prefix(ancestor)?))
 }
 
+/// Aggregates command outcomes and assigns the suite's final status.
+///
+/// # Parameters
+///
+/// * `suite` supplies command kinds and the configured minimum test count.
+/// * `required` requires at least one executed test when the suite has tests.
+/// * `report` receives test totals, errors, and the resulting status.
 fn evaluate_suite(suite: &SuiteSpec, required: bool, report: &mut SuiteReport) {
     for (command, result) in suite.commands.iter().zip(&report.commands) {
         if command.kind == CommandKind::Test {
@@ -731,6 +1029,13 @@ fn evaluate_suite(suite: &SuiteSpec, required: bool, report: &mut SuiteReport) {
     .to_owned();
 }
 
+/// Combines cleanup errors, remaining paths, and optional reclaimed-resource
+/// totals.
+///
+/// # Parameters
+///
+/// * `target` receives the combined report.
+/// * `source` contributes the report being merged.
 fn merge_cleanup(target: &mut CleanupReport, source: CleanupReport) {
     target.remaining.extend(source.remaining);
     target.errors.extend(source.errors);
@@ -744,6 +1049,20 @@ fn merge_cleanup(target: &mut CleanupReport, source: CleanupReport) {
     };
 }
 
+/// Reads the shared Rust toolchain name from the project's infra defaults.
+///
+/// # Parameters
+///
+/// * `project` is the root used to locate `.infra/tools/defaults.toml`.
+///
+/// # Returns
+///
+/// Returns the configured shared Rust toolchain name.
+///
+/// # Errors
+///
+/// Returns an error when the file is unreadable, invalid TOML, or has an
+/// invalid toolchain value.
 fn shared_toolchain(project: &Path) -> Result<String> {
     let path = project.join(".infra/tools/defaults.toml");
     let text = fs::read_to_string(&path).with_context(|| format!("read shared Rust toolchain {}", path.display()))?;
@@ -757,26 +1076,4 @@ fn shared_toolchain(project: &Path) -> Result<String> {
         "invalid shared build_toolchain"
     );
     Ok(value.to_owned())
-}
-
-struct UnavailableBackend {
-    capability: Capability,
-}
-
-impl Backend for UnavailableBackend {
-    fn probe(&self) -> Result<Capability> {
-        Ok(self.capability.clone())
-    }
-    fn start(&mut self, _context: &SessionContext) -> Result<EnvironmentInfo> {
-        bail!("unavailable backend cannot start")
-    }
-    fn execute(&mut self, _suite: &SuiteSpec, _context: &SessionContext) -> Result<Vec<ExecutionResult>> {
-        bail!("unavailable backend cannot execute")
-    }
-    fn cleanup(&mut self, _context: &SessionContext) -> Result<CleanupReport> {
-        Ok(CleanupReport::default())
-    }
-    fn stop(&mut self) -> Result<()> {
-        Ok(())
-    }
 }

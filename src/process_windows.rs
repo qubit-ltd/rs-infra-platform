@@ -7,17 +7,57 @@
 // =============================================================================
 //! Windows command encoding and atomic process containment.
 
-use std::collections::BTreeMap;
-
 use anyhow::Result;
 use anyhow::ensure;
 
-type Environment = BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)>;
+// The parent loads this module through #[path], so child paths are relative
+// to src/ rather than src/process_windows/.
+#[path = "process_windows/environment.rs"]
+mod environment;
 
+use self::environment::environment_block;
+use self::environment::environment_values;
+
+/// Reports whether Windows has confirmed that a job contains no active process.
+///
+/// A missing job or accounting result is not proof of termination; only an
+/// explicit zero active-process count establishes that condition.
+///
+/// # Parameters
+///
+/// `active` is the active-process count returned by Windows, or `None` when no
+/// accounting result is available.
+///
+/// # Returns
+///
+/// Returns `true` only when Windows explicitly reports zero active processes.
+#[must_use]
+#[inline]
 fn job_termination_proven(active: Option<u32>) -> bool {
     active == Some(0)
 }
 
+/// Encodes a Windows executable and arguments using the CRT quoting rules.
+///
+/// `raw_tail` is reserved for a trusted script command tail and is appended
+/// verbatim after the validated command options. Inputs must not contain NUL;
+/// the returned UTF-16 command line is NUL-terminated and limited to 32,767
+/// code units.
+///
+/// # Parameters
+///
+/// `executable` is the UTF-16 executable path; `arguments` are the UTF-16 argv
+/// entries excluding the executable; `raw_tail` is an optional trusted script
+/// tail appended verbatim.
+///
+/// # Returns
+///
+/// Returns a NUL-terminated UTF-16 command line.
+///
+/// # Errors
+///
+/// Returns an error when inputs contain invalid NUL/quote data or exceed the
+/// Windows command-line limit.
 fn command_line(executable: &[u16], arguments: &[Vec<u16>], raw_tail: Option<&[u16]>) -> Result<Vec<u16>> {
     ensure!(
         !executable.contains(&0) && !executable.contains(&34),
@@ -67,45 +107,13 @@ fn command_line(executable: &[u16], arguments: &[Vec<u16>], raw_tail: Option<&[u
     Ok(result)
 }
 
-fn environment_values(entries: &[(Vec<u16>, Vec<u16>)]) -> Result<Environment> {
-    let mut values = BTreeMap::new();
-    for (key, value) in entries {
-        ensure!(
-            !key.is_empty() && key.iter().all(|unit| (1..=127).contains(unit)) && !value.contains(&0),
-            "Windows environment names must be nonempty ASCII without NUL; values must not contain NUL"
-        );
-        let hidden_drive = key.len() == 3 && key[0] == 61 && (key[1] as u8).is_ascii_alphabetic() && key[2] == 58;
-        ensure!(!key.contains(&61) || hidden_drive, "invalid Windows environment name");
-        let folded = key
-            .iter()
-            .map(|unit| (*unit as u8).to_ascii_uppercase() as u16)
-            .collect();
-        values.insert(folded, (key.clone(), value.clone()));
-    }
-    Ok(values)
-}
-
-fn environment_block(values: &Environment) -> Vec<u16> {
-    let mut block = Vec::new();
-    for (key, value) in values.values() {
-        block.extend(key);
-        block.push(61);
-        block.extend(value);
-        block.push(0);
-    }
-    block.push(0);
-    if values.is_empty() {
-        block.push(0);
-    }
-    block
-}
-
 #[cfg(windows)]
 pub(super) use native::Process;
 #[cfg(windows)]
 pub(super) use native::retry_stop;
 
 #[cfg(windows)]
+#[path = "process_windows/native"]
 mod native {
     use std::ffi::OsStr;
     use std::ffi::OsString;
@@ -117,11 +125,8 @@ mod native {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::io::FromRawHandle;
     use std::os::windows::io::OwnedHandle;
-    use std::os::windows::process::ExitStatusExt;
     use std::path::Path;
     use std::path::PathBuf;
-    use std::process::ExitStatus;
-    use std::ptr::null;
     use std::ptr::null_mut;
     use std::thread;
     use std::time::Duration;
@@ -133,22 +138,11 @@ mod native {
     use anyhow::ensure;
     use windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
     use windows_sys::Win32::Foundation::DuplicateHandle;
-    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Foundation::SetLastError;
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-    use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
-    use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
-    use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
     use windows_sys::Win32::System::JobObjects::JobObjectBasicAccountingInformation;
-    use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
     use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
     use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
-    use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
     use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
@@ -156,37 +150,22 @@ mod native {
     use windows_sys::Win32::System::Registry::RegGetValueW;
     use windows_sys::Win32::System::SystemServices::JOB_OBJECT_QUERY;
     use windows_sys::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
-    use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
-    use windows_sys::Win32::System::Threading::CreateProcessW;
-    use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
-    use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-    use windows_sys::Win32::System::Threading::INFINITE;
-    use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
-    use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
-    use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
-    use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_JOB_LIST;
-    use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
-    use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-    use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
-    use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-    use super::Environment;
-    use super::command_line;
+    use super::environment::Environment;
     use super::environment_block;
     use super::environment_values;
-    use crate::process::ProcessSpec;
     use crate::process::StopIdentity;
 
-    pub(crate) struct Process {
-        handle: OwnedHandle,
-        job: OwnedHandle,
-        identity: StopIdentity,
-        stopped: bool,
-    }
+    mod attributes;
+    mod process;
 
+    pub(crate) use process::Process;
+
+    /// Reads and normalizes the Windows machine identifier used to scope jobs.
+    ///
+    /// Registry failures and malformed identifiers are returned to prevent a
+    /// stop identity from being trusted on an unknown host.
     fn host_identity() -> Result<String> {
         let key: Vec<_> = "SOFTWARE\\Microsoft\\Cryptography\0".encode_utf16().collect();
         let name: Vec<_> = "MachineGuid\0".encode_utf16().collect();
@@ -216,6 +195,26 @@ mod native {
         Ok(host)
     }
 
+    /// Reopens and stops a process job identified by a prior stop identity.
+    ///
+    /// Returns `false` when the identity is not a Windows identity, belongs to
+    /// another host, or does not name this crate's job format. A missing job
+    /// also returns `false` because its absence does not prove termination.
+    /// Registry and Windows API failures are returned.
+    ///
+    /// # Parameters
+    ///
+    /// `identity` is the previously recorded Windows host and job name.
+    ///
+    /// # Returns
+    ///
+    /// `true` means the matching job was reopened and stopped. `false` means
+    /// the identity did not establish an owned job that needs stopping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the host identity cannot be verified or Windows
+    /// cannot reopen or stop the job.
     pub(crate) fn retry_stop(identity: &StopIdentity) -> Result<bool> {
         let StopIdentity::Windows { host, job } = identity else {
             return Ok(false);
@@ -243,6 +242,23 @@ mod native {
         Ok(true)
     }
 
+    /// Terminates a job and waits until Windows reports no active members.
+    ///
+    /// The wait is bounded to five seconds; timeout or API failure is returned
+    /// so callers do not mistake a requested termination for completed stop.
+    ///
+    /// # Parameters
+    ///
+    /// `job` is the owned Windows job whose processes must be terminated.
+    ///
+    /// # Returns
+    ///
+    /// Returns `()` after Windows confirms that no job members remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if termination, accounting queries, or the bounded wait
+    /// fails.
     fn stop_job(job: &OwnedHandle) -> Result<()> {
         if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
             return Err(io::Error::last_os_error()).context("terminate atomic process job");
@@ -273,59 +289,19 @@ mod native {
         }
     }
 
-    struct Attributes {
-        storage: Vec<usize>,
-    }
-
-    impl Attributes {
-        fn new() -> Result<Self> {
-            let mut bytes = 0;
-            // SAFETY: the first call queries the exact attribute-list allocation size.
-            unsafe {
-                InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes);
-            }
-            ensure!(bytes > 0, "query process attribute allocation failed");
-            let mut storage = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
-            // SAFETY: usize storage has pointer alignment and the requested byte capacity.
-            if unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut bytes) } == 0 {
-                return Err(io::Error::last_os_error()).context("initialize process attributes");
-            }
-            Ok(Self { storage })
-        }
-
-        fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-            self.storage.as_mut_ptr().cast()
-        }
-
-        fn set(&mut self, attribute: u32, handles: &[HANDLE]) -> Result<()> {
-            // SAFETY: callers retain each handle array until after CreateProcessW returns.
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    self.pointer(),
-                    0,
-                    attribute as usize,
-                    handles.as_ptr().cast(),
-                    std::mem::size_of_val(handles),
-                    null_mut(),
-                    null(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error()).context("set atomic process creation attribute");
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for Attributes {
-        fn drop(&mut self) {
-            // SAFETY: the initialized list remains allocated until after deletion.
-            unsafe {
-                DeleteProcThreadAttributeList(self.pointer());
-            }
-        }
-    }
-
+    /// Duplicates a controlled stdio file into an owned inheritable handle.
+    ///
+    /// # Parameters
+    ///
+    /// `file` is the source standard stream handle; it remains borrowed.
+    ///
+    /// # Returns
+    ///
+    /// Returns ownership of an inheritable duplicate of `file`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Windows cannot duplicate the handle.
     fn inherited(file: &File) -> Result<OwnedHandle> {
         let mut duplicate = null_mut();
         // SAFETY: source is borrowed; only the new handle becomes owned and
@@ -347,6 +323,20 @@ mod native {
         Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
     }
 
+    /// Encodes a Windows string as NUL-terminated UTF-16, rejecting interior
+    /// NUL.
+    ///
+    /// # Parameters
+    ///
+    /// `value` is the Windows string to encode.
+    ///
+    /// # Returns
+    ///
+    /// Returns the encoded string with one trailing NUL code unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` contains an interior NUL.
     fn terminated(value: &OsStr) -> Result<Vec<u16>> {
         let mut value: Vec<_> = value.encode_wide().collect();
         ensure!(!value.contains(&0), "NUL in Windows path");
@@ -354,6 +344,24 @@ mod native {
         Ok(value)
     }
 
+    /// Resolves a supported native executable through the controlled directory.
+    ///
+    /// Relative paths use `cwd`; bare names search the supplied Windows PATH.
+    /// Only `.exe` executables are accepted.
+    ///
+    /// # Parameters
+    ///
+    /// `program` is the requested executable name; `cwd` resolves relative
+    /// paths; `environment` supplies the validated Windows PATH value.
+    ///
+    /// # Returns
+    ///
+    /// Returns the canonical path of the first matching native executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is unsupported, PATH is unavailable, or
+    /// no matching executable can be resolved.
     fn executable(program: &str, cwd: &Path, environment: &Environment) -> Result<PathBuf> {
         ensure!(
             !program.is_empty() && !program.contains('\0'),
@@ -407,247 +415,6 @@ mod native {
             "Windows executable was not found in controlled PATH: {}",
             program.display()
         )
-    }
-
-    impl Process {
-        pub(crate) fn stop_identity(&self) -> Option<StopIdentity> {
-            Some(self.identity.clone())
-        }
-        pub(crate) fn spawn_spec(
-            spec: &ProcessSpec,
-            stdin: Option<File>,
-            stdout: File,
-            stderr: File,
-            raw_tail: Option<&OsStr>,
-        ) -> Result<Self> {
-            let mut entries: Vec<_> = std::env::vars_os()
-                .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect()))
-                .collect();
-            entries.extend(
-                spec.env
-                    .iter()
-                    .map(|(key, value)| (key.encode_wide().collect(), value.encode_wide().collect())),
-            );
-            let environment = environment_values(&entries)?;
-            let environment_block = environment_block(&environment);
-            let cwd = std::fs::canonicalize(&spec.cwd).context("resolve Windows process directory")?;
-            let executable = executable(&spec.argv[0], &cwd, &environment)?;
-            if raw_tail.is_some() {
-                let trusted = spec.argv.len() == 5
-                    && spec.argv[1..]
-                        .iter()
-                        .zip(["/u", "/d", "/s", "/c"])
-                        .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected));
-                ensure!(
-                    trusted
-                        && executable.file_name().is_some_and(|name| name
-                            .to_str()
-                            .is_some_and(|value| value.eq_ignore_ascii_case("cmd.exe"))),
-                    "trusted raw scripts require cmd.exe /u /d /s /c"
-                );
-            }
-            let arguments: Vec<_> = spec.argv[1..]
-                .iter()
-                .map(|argument| argument.encode_utf16().collect())
-                .collect();
-            let raw_tail: Option<Vec<_>> = raw_tail.map(|tail| tail.encode_wide().collect());
-            let executable_units: Vec<_> = executable.as_os_str().encode_wide().collect();
-            let mut command_line = command_line(&executable_units, &arguments, raw_tail.as_deref())?;
-            let application = terminated(executable.as_os_str())?;
-            let cwd = terminated(cwd.as_os_str())?;
-            let stdin = match stdin {
-                Some(stdin) => stdin,
-                None => File::open("NUL").context("open Windows null stdin")?,
-            };
-            let stdin = inherited(&stdin)?;
-            let stdout = inherited(&stdout)?;
-            let stderr = inherited(&stderr)?;
-            let handles = [stdin.as_raw_handle(), stdout.as_raw_handle(), stderr.as_raw_handle()];
-            let mut nonce = [0_u8; 32];
-            getrandom::fill(&mut nonce)
-                .map_err(|error| anyhow::anyhow!("generate process job ownership nonce: {error}"))?;
-            let name = format!(
-                "Global\\rs-infra-platform-{}",
-                nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-            );
-            let identity = StopIdentity::Windows {
-                host: host_identity()?,
-                job: name.clone(),
-            };
-            let name = terminated(OsStr::new(&name))?;
-            // SAFETY: the job handle is non-inheritable. A random global name permits owned
-            // retries across controller sessions; a preexisting object is never reused.
-            unsafe {
-                SetLastError(0);
-            }
-            let job = unsafe { CreateJobObjectW(null(), name.as_ptr()) };
-            let job_error = unsafe { GetLastError() };
-            if job.is_null() {
-                return Err(io::Error::last_os_error()).context("create atomic process job");
-            }
-            let job = unsafe { OwnedHandle::from_raw_handle(job) };
-            ensure!(
-                job_error != ERROR_ALREADY_EXISTS,
-                "owned process job name already exists"
-            );
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if unsafe {
-                SetInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectExtendedLimitInformation,
-                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error()).context("configure atomic process job");
-            }
-            let jobs = [job.as_raw_handle()];
-            let mut attributes = Attributes::new()?;
-            attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-            let mut startup = STARTUPINFOEXW::default();
-            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-            startup.StartupInfo.hStdInput = handles[0];
-            startup.StartupInfo.hStdOutput = handles[1];
-            startup.StartupInfo.hStdError = handles[2];
-            startup.lpAttributeList = attributes.pointer();
-            let mut info = PROCESS_INFORMATION::default();
-            // SAFETY: every mutable/immutable UTF16 buffer and attribute array remains
-            // alive; JOB_LIST associates containment before any user
-            // instruction can execute. Only the three explicitly listed stdio
-            // handles are inherited, never the job ownership handle.
-            let created = unsafe {
-                CreateProcessW(
-                    application.as_ptr(),
-                    command_line.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                    environment_block.as_ptr().cast(),
-                    cwd.as_ptr(),
-                    &startup.StartupInfo,
-                    &mut info,
-                )
-            };
-            if created == 0 {
-                return Err(io::Error::last_os_error()).context("CreateProcessW with atomic Job Object");
-            }
-            let handle = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-            let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
-            drop(thread);
-            Ok(Self {
-                handle,
-                job,
-                identity,
-                stopped: false,
-            })
-        }
-
-        pub(crate) fn poll_exit(&mut self) -> Result<bool> {
-            match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
-                WAIT_OBJECT_0 => Ok(true),
-                WAIT_TIMEOUT => Ok(false),
-                _ => Err(io::Error::last_os_error()).context("poll atomic Windows process"),
-            }
-        }
-
-        pub(crate) fn wait(&mut self) -> Result<ExitStatus> {
-            ensure!(
-                unsafe { WaitForSingleObject(self.handle.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0,
-                "wait for atomic Windows process failed"
-            );
-            let mut code = 0;
-            if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } == 0 {
-                return Err(io::Error::last_os_error()).context("read Windows process exit status");
-            }
-            Ok(ExitStatus::from_raw(code))
-        }
-
-        pub(crate) fn stop_tree(&mut self) -> Result<()> {
-            if self.stopped {
-                return Ok(());
-            }
-            stop_job(&self.job)?;
-            self.stopped = true;
-            Ok(())
-        }
-    }
-
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.stop_tree();
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::collections::BTreeMap;
-        use std::ffi::OsString;
-        use std::fs::File;
-        use std::os::windows::io::AsRawHandle;
-        use std::time::Duration;
-
-        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
-
-        use super::Process;
-        use super::retry_stop;
-        use crate::process::ProcessSpec;
-
-        #[test]
-        fn test_create_assigns_job_and_reopens_owned_stop_identity() {
-            let root = tempfile::tempdir().expect("create atomic Job test root");
-            let spec = ProcessSpec {
-                argv: vec![
-                    std::env::current_exe()
-                        .expect("locate fixture executable")
-                        .to_string_lossy()
-                        .into_owned(),
-                    "--exact".into(),
-                    "process::tests::process_fixture".into(),
-                    "--ignored".into(),
-                    "--nocapture".into(),
-                ],
-                cwd: root.path().into(),
-                env: BTreeMap::from([
-                    (OsString::from("PLATFORM_PROCESS_MODE"), OsString::from("stream")),
-                    (OsString::from("PLATFORM_PROCESS_ROOT"), root.path().as_os_str().into()),
-                ]),
-                timeout: Duration::from_secs(5),
-                stdout: root.path().join("stdout"),
-                stderr: root.path().join("stderr"),
-            };
-            let mut process = Process::spawn_spec(
-                &spec,
-                None,
-                File::create(&spec.stdout).expect("create stdout"),
-                File::create(&spec.stderr).expect("create stderr"),
-                None,
-            )
-            .expect("create process atomically in Job");
-            let mut contained = 0;
-            assert_ne!(
-                unsafe {
-                    IsProcessInJob(
-                        process.handle.as_raw_handle(),
-                        process.job.as_raw_handle(),
-                        &mut contained,
-                    )
-                },
-                0
-            );
-            assert_ne!(
-                contained, 0,
-                "process must already belong to the Job returned by creation"
-            );
-            let identity = process.stop_identity().expect("capture named Job identity");
-            assert!(retry_stop(&identity).expect("reopen and stop the owned Job"));
-            process.stop_tree().expect("confirm Job members are gone");
-            process.wait().expect("observe stopped process");
-        }
     }
 }
 
