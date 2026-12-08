@@ -11,8 +11,7 @@
       "name": "no-default-features",
       "commands": ["check", "test", "doc"],
       "defaultFeatures": false,
-      "features": [],
-      "parallel": false
+      "features": []
     }
   ]
 }

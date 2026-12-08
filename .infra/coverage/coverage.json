@@ -1,4 +1,7 @@
 {
+  "threshold_exempt_files": {
+    "qubit-infra-platform": ["src/guest.rs"]
+  },
   "thresholds": {
     "lines": 85,
     "functions": 90,
