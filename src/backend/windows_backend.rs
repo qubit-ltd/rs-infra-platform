@@ -1503,7 +1503,6 @@ mod tests {
     use serde_json::from_str;
     use serde_json::json;
     use serde_json::to_vec;
-    use tempfile::tempdir;
     use toml::Value as TomlValue;
 
     use super::WindowsBackend;
@@ -1512,6 +1511,12 @@ mod tests {
     use crate::model::CleanupPolicy;
     use crate::model::RunId;
     use crate::model::SessionContext;
+
+    /// Creates a short test root so Unix-domain QMP sockets stay within the
+    /// platform path limit even when the harness `TMPDIR` is deeply nested.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        tempfile::tempdir_in("/tmp")
+    }
 
     /// Configures a fake SSH executable and a deterministic token for local
     /// protocol tests.

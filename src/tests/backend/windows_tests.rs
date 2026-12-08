@@ -63,7 +63,7 @@ fn test_unconfigured_differs_from_invalid_config() {
             .expect("probe"),
         Capability::Unconfigured(_)
     ));
-    let root = tempfile::tempdir().expect("fixture");
+    let root = tempfile::tempdir_in("/tmp").expect("fixture");
     let mut settings = toml::Value::try_from(json!({
         "qemu": "/usr/bin/qemu-system-x86_64",
         "image": root.path().join("missing-image"),
@@ -98,7 +98,7 @@ fn test_unconfigured_differs_from_invalid_config() {
 
 #[test]
 fn test_borrowed_stop_never_contacts_qmp() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = tempfile::tempdir_in("/tmp").expect("fixture");
     let (mut backend, _) = backend(root.path(), "");
     let socket = root.path().join("qmp/windows.qmp");
     fs::create_dir_all(socket.parent().expect("parent")).expect("socket directory");
@@ -113,7 +113,7 @@ fn test_borrowed_stop_never_contacts_qmp() {
 
 #[test]
 fn test_ssh_keeps_untrusted_suite_argv_in_stdin_and_preserves_exit_nine() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = tempfile::tempdir_in("/tmp").expect("fixture");
     let script = r#"import sys,json,pathlib
 r=json.load(sys.stdin)
 with open('captured.jsonl','a') as f: f.write(json.dumps({'argv':sys.argv[1:],'request':r})+'\n')
@@ -155,7 +155,7 @@ print(json.dumps({'protocol_version':1,'request_id':r['request_id'],'run_id':r['
 
 #[test]
 fn test_vm_lease_contention_prevents_start() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = tempfile::tempdir_in("/tmp").expect("fixture");
     let (mut backend, context) = backend(root.path(), "");
     let parent = root.path().join("qmp");
     fs::create_dir_all(&parent).expect("QMP root");
@@ -167,7 +167,7 @@ fn test_vm_lease_contention_prevents_start() {
 
 #[test]
 fn test_host_preserves_partial_guest_results_and_archives_logs_before_infra_error() {
-    let root = tempfile::tempdir().expect("partial guest response fixture");
+    let root = tempfile::tempdir_in("/tmp").expect("partial guest response fixture");
     let script = r#"import sys,json
 r=json.load(sys.stdin)
 p={'results':[{'exit_code':0,'timed_out':False,'cancelled':False,'tests_passed':1,'tests_failed':0,'tests_ignored':0,'stdout':'C:\\reports\\first.stdout','stderr':'C:\\reports\\first.stderr'}],'infrastructure_error':'spawn failed: missing guest program'} if r['op']=='execute' else {'data':list(b'first command log'),'eof':True}

@@ -36,3 +36,13 @@ impl Display for ProcessStarted {
 }
 
 impl Error for ProcessStarted {}
+
+#[cfg(test)]
+mod tests {
+    use super::ProcessStarted;
+
+    #[test]
+    fn test_process_started_error_has_stable_display() {
+        assert_eq!(ProcessStarted.to_string(), "process started before setup failed");
+    }
+}

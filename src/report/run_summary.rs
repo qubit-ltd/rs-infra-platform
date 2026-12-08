@@ -103,3 +103,41 @@ impl RunSummary {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::RunSummary;
+    use crate::model::CleanupReport;
+
+    #[test]
+    fn test_summary_persists_and_prints_complete_outcome() {
+        let reports = tempfile::tempdir().expect("report directory");
+        let retained = reports.path().join("retained");
+        let summary = RunSummary {
+            version: 1,
+            run_id: "run-id".into(),
+            success: false,
+            state: "failed".into(),
+            snapshot_digest: None,
+            suites: Vec::new(),
+            errors: vec!["run error".into()],
+            cleanup: CleanupReport {
+                errors: vec!["cleanup error".into()],
+                ..CleanupReport::default()
+            },
+            report_dir: reports.path().to_path_buf(),
+            retained_path: Some(retained.clone()),
+        };
+
+        summary.persist().expect("persist summary");
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(reports.path().join("summary.json")).expect("summary file"))
+                .expect("summary JSON");
+        assert_eq!(persisted["run_id"], "run-id");
+        assert_eq!(persisted["cleanup"]["errors"][0], "cleanup error");
+
+        summary.print();
+    }
+}

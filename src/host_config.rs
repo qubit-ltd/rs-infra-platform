@@ -136,3 +136,14 @@ fn default_storage() -> Result<PathBuf> {
             .join("rs-infra/platform"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::default_storage;
+
+    #[test]
+    fn test_default_storage_uses_platform_cache_location() {
+        let path = default_storage().expect("default storage path");
+        assert!(path.ends_with("rs-infra/platform"));
+    }
+}

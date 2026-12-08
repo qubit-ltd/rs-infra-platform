@@ -105,3 +105,50 @@ impl Backend for UnavailableBackend {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::UnavailableBackend;
+    use crate::backend::Backend;
+    use crate::model::Capability;
+    use crate::model::CleanupPolicy;
+    use crate::model::Platform;
+    use crate::model::RunId;
+    use crate::model::SessionContext;
+    use crate::model::SuiteSpec;
+
+    #[test]
+    fn test_unsupported_route_reports_capability_and_refuses_execution() {
+        let context = SessionContext {
+            run_id: RunId("unsupported-run".into()),
+            host_run_dir: PathBuf::from("host-run"),
+            snapshot_root: PathBuf::from("snapshot"),
+            project_relative: PathBuf::from("."),
+            report_dir: PathBuf::from("reports"),
+            toolchain: "stable".into(),
+            cleanup: CleanupPolicy::Enabled,
+        };
+        let suite = SuiteSpec {
+            id: "unsupported-suite".into(),
+            platforms: vec![Platform::Linux],
+            target: None,
+            commands: Vec::new(),
+            timeout_seconds: 1,
+            minimum_tests: 0,
+            requirements: Vec::new(),
+            data: Vec::new(),
+        };
+        let capability = Capability::Unsupported("test route".into());
+        let mut backend = UnavailableBackend::new(capability.clone());
+
+        assert!(
+            matches!(backend.probe().expect("capability"), Capability::Unsupported(value) if value == "test route")
+        );
+        assert!(backend.start(&context).is_err());
+        assert!(backend.execute(&suite, &context).is_err());
+        assert!(backend.cleanup(&context).expect("cleanup").errors.is_empty());
+        backend.stop().expect("stop");
+    }
+}
