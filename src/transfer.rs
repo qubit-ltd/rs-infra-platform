@@ -61,13 +61,10 @@ pub(crate) fn validate_manifest(entries: &[Entry]) -> Result<()> {
         }
     }
     for entry in entries {
-        let mut parent = Path::new(&entry.path).parent();
-        while let Some(path) = parent {
-            ensure!(
-                !files.contains(&path.to_string_lossy().to_uppercase()),
-                "file is also a parent directory"
-            );
-            parent = path.parent();
+        let mut parent = entry.path.as_str();
+        while let Some((path, _)) = parent.rsplit_once('/') {
+            ensure!(!files.contains(&path.to_uppercase()), "file is also a parent directory");
+            parent = path;
         }
     }
     Ok(())
@@ -170,9 +167,10 @@ fn collect(root: &Path, directory: &Path, entries: &mut Vec<Entry>) -> Result<()
         );
         let relative = path
             .strip_prefix(root)?
-            .to_str()
-            .context("snapshot filename is not UTF-8")?
-            .to_owned();
+            .components()
+            .map(|component| component.as_os_str().to_str().context("snapshot filename is not UTF-8"))
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
         entries.push(Entry {
             path: relative,
             directory: metadata.is_dir(),

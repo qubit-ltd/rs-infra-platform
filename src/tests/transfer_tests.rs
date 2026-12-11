@@ -40,6 +40,7 @@ fn test_windows_manifest_rejects_unsafe_names_and_aliases() {
     }
     assert!(validate_manifest(&[file("Src/lib.rs"), file("src/LIB.rs")]).is_err());
     assert!(validate_manifest(&[file("same"), file("same")]).is_err());
+    assert!(validate_manifest(&[file("a/b"), file("a/b/c")]).is_err());
 }
 
 #[test]
