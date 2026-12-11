@@ -155,7 +155,7 @@ print(json.dumps({'protocol_version':1,'request_id':r['request_id'],'run_id':r['
 
 #[test]
 fn test_vm_lease_contention_prevents_start() {
-    let root = tempfile::tempdir_in("/tmp").expect("fixture");
+    let root = tempfile::tempdir_in(fs::canonicalize("/tmp").expect("temporary directory")).expect("fixture");
     let (mut backend, context) = backend(root.path(), "");
     let parent = root.path().join("qmp");
     fs::create_dir_all(&parent).expect("QMP root");

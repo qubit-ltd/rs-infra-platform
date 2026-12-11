@@ -60,6 +60,7 @@ fn test_manifest_recurses_and_hashes_snapshot_files() {
 }
 
 #[test]
+#[cfg(unix)]
 fn test_manifest_rejects_symlink_entries() {
     let root = tempfile::tempdir().expect("snapshot root");
     std::os::unix::fs::symlink("missing-target", root.path().join("link")).expect("symlink");

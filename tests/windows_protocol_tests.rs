@@ -316,7 +316,8 @@ fn test_host_clean_recovers_actual_guest_prepare_rollback() {
     use sha2::Digest;
     use sha2::Sha256;
 
-    let root = tempfile::tempdir().expect("host/guest rollback recovery fixture");
+    let root = tempfile::tempdir_in(fs::canonicalize("/tmp").expect("temporary directory"))
+        .expect("host/guest rollback recovery fixture");
     let project = root.path().join("project");
     let store = root.path().join("host-store");
     fs::create_dir_all(project.join("src")).expect("project sources");

@@ -11,6 +11,15 @@ case "$entrypoint" in
     *) echo "error: unsupported infrastructure entrypoint '$entrypoint'" >&2; exit 2 ;;
 esac
 
+if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
+    for arg in "$@"; do
+        if [[ "$arg" == "--check-project-files" ]]; then
+            echo "error: unsupported legacy option --check-project-files" >&2
+            exit 2
+        fi
+    done
+fi
+
 if [[ -n "${RS_INFRA_CACHE_DIR:-}" ]]; then
     cache_home=$RS_INFRA_CACHE_DIR
 elif [[ "${RUNNER_OS:-}" == "Windows" && -n "${RUNNER_TEMP:-}" ]]; then
@@ -205,19 +214,6 @@ run_latest() {
     "$manager_bin" latest --project "$project_root" --tool "$tool" -- "$@"
 }
 
-coverage_check_project_files=false
-coverage_args=()
-if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
-    for arg in "$@"; do
-        if [[ "$arg" == --check-project-files ]]; then
-            coverage_check_project_files=true
-        else
-            coverage_args+=("$arg")
-        fi
-    done
-fi
-
-coverage_hook="$project_root/.infra/project-coverage-check.local.sh"
 coverage_report="$project_root/coverage.json"
 coverage_lock="$project_root/target/infra/coverage-run.lock"
 coverage_lock_owned=false
@@ -238,15 +234,9 @@ coverage_child_lock=
 coverage_acquiring=false
 coverage_pending_signal=
 coverage_pending_status=0
-if [[ "$coverage_check_project_files" == true ]]; then
-    [[ -x "$coverage_hook" ]] || {
-        echo "error: --check-project-files requires executable project hook $coverage_hook" >&2
-        exit 2
-    }
-fi
 if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
     coverage_lock_requested=true
-elif [[ "$entrypoint" == ".infra/bin/ci-check.sh" && -x "$coverage_hook" ]]; then
+elif [[ "$entrypoint" == ".infra/bin/ci-check.sh" ]]; then
     coverage_lock_requested=true
     coverage_cleanup_needed=true
 fi
@@ -643,15 +633,8 @@ case "$entrypoint" in
         ;;
     .infra/bin/coverage.sh)
         prepare_dependencies
-        run_latest rs-infra-coverage --project "$project_root" collect "${coverage_args[@]}"
+        run_latest rs-infra-coverage --project "$project_root" collect "$@"
         "$shared_root/.infra/lib/coverage-report.sh"
-        if [[ "$coverage_check_project_files" == true ]]; then
-            [[ -f "$coverage_report" ]] || {
-                echo "error: coverage report was not generated at $coverage_report" >&2
-                exit 1
-            }
-            "$coverage_hook" "$coverage_report"
-        fi
         ;;
     .infra/bin/dependency-update.sh)
         prepare_dependencies
@@ -678,13 +661,6 @@ case "$entrypoint" in
         ;;
     .infra/bin/prepare-local-path-dependencies.sh)
         exec "$shared_root/.infra/lib/prepare-local-path-dependencies.sh" "$@"
-        ;;
-    .infra/bin/project-ci-check.sh)
-        project_hook="$project_root/.infra/project-ci-check.local.sh"
-        if [[ -x "$project_hook" ]]; then
-            exec "$project_hook" "$@"
-        fi
-        exit 0
         ;;
     .infra/bin/style-check.sh)
         prepare_dependencies

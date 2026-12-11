@@ -1515,7 +1515,7 @@ mod tests {
     /// Creates a short test root so Unix-domain QMP sockets stay within the
     /// platform path limit even when the harness `TMPDIR` is deeply nested.
     fn tempdir() -> std::io::Result<tempfile::TempDir> {
-        tempfile::tempdir_in("/tmp")
+        tempfile::tempdir_in(fs::canonicalize("/tmp")?)
     }
 
     /// Configures a fake SSH executable and a deterministic token for local
