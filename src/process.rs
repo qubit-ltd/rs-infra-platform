@@ -351,8 +351,8 @@ fn drive_process(
     timeout: Duration,
 ) -> Result<ExecutionState> {
     let primary = observe_process(process, cancelled, timeout);
-    // Even successful parents may leave children running and holding log or target
-    // files.
+    // Even successful parents may leave children running and holding log or
+    // target files.
     let identity = process.stop_identity();
     finish_after_stop(primary, process.stop_tree(), identity)
 }
@@ -529,8 +529,8 @@ mod controlled {
             return Ok(false);
         }
         let threads: u32 = fields.get(17).context("missing process thread count")?.parse()?;
-        // Linux can hide /proc/PID/task once the main thread exits even while siblings
-        // live.
+        // Linux can hide /proc/PID/task once the main thread exits even while
+        // siblings live.
         Ok(threads > 1)
     }
 
@@ -871,8 +871,8 @@ mod controlled {
         loop {
             let mut pids = vec![0_i32; capacity];
             let bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
-            // SAFETY: the output buffer is properly aligned and sized for the requested PID
-            // list.
+            // SAFETY: the output buffer is properly aligned and sized for the
+            // requested PID list.
             let used = unsafe { proc_listpids(PROC_PGRP_ONLY, group as u32, pids.as_mut_ptr().cast(), bytes) };
             let known_absent =
                 used == 0 && unsafe { kill(-group, 0) } < 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH);
@@ -936,7 +936,8 @@ mod controlled {
         read_error: &'static str,
         incomplete_error: &'static str,
     ) -> Result<Option<proc_bsdinfo>> {
-        // SAFETY: the record's integer fields and arrays permit zero initialization.
+        // SAFETY: the record's integer fields and arrays permit zero
+        // initialization.
         let mut info: proc_bsdinfo = unsafe { std::mem::zeroed() };
         let expected = std::mem::size_of::<proc_bsdinfo>() as i32;
         // SAFETY: info is a correctly sized initialized output structure.
@@ -993,15 +994,15 @@ mod controlled {
     /// Must run only in the post-fork child. Its operations must remain limited
     /// to async-signal-safe libc calls and initialized stack data.
     unsafe fn watchdog(monitor: i32, ready: i32, group: pid_t, descriptor_limit: i32) -> ! {
-        // SAFETY: all pointers refer to initialized stack data; every operation below
-        // is async-signal-safe. No Rust IO, allocation, destructors, locks, or
-        // unwinding occur.
+        // SAFETY: all pointers refer to initialized stack data; every operation
+        // below is async-signal-safe. No Rust IO, allocation, destructors,
+        // locks, or unwinding occur.
         unsafe {
             let mut signals: sigset_t = std::mem::zeroed();
             sigfillset(&mut signals);
             sigprocmask(SIG_SETMASK, &signals, null_mut());
-            // The anchor reserves the target PGID even if init reaps the leader after
-            // controller death.
+            // The anchor reserves the target PGID even if init reaps the leader
+            // after controller death.
             let mut anchor_lifetime = [0_i32; 2];
             if pipe(anchor_lifetime.as_mut_ptr()) != 0 {
                 _exit(125);
@@ -1035,7 +1036,8 @@ mod controlled {
             let mut byte = 0_u8;
             while read(monitor, (&mut byte as *mut u8).cast(), 1) > 0 {}
             let response = if kill(-group, SIGKILL) == 0 { 1_u8 } else { 2_u8 };
-            // No later killpg is permitted after releasing the anchor's group identity.
+            // No later killpg is permitted after releasing the anchor's group
+            // identity.
             let mut status = 0;
             waitpid(anchor, &mut status, 0);
             write(ready, (&response as *const u8).cast(), 1);
@@ -1212,8 +1214,8 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let mut info: siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: inspect our own child without reaping it, preserving its PID and PGID
-        // identity.
+        // SAFETY: inspect our own child without reaping it, preserving its PID
+        // and PGID identity.
         let observed = unsafe {
             waitid(
                 P_PID,

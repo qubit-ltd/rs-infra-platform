@@ -46,7 +46,8 @@ fn test_actual_platform_filesystem() {
         "build_toolchain = \"1.94.0\"\n",
     )
     .expect("shared toolchain");
-    // Build the TOML through serde to preserve Windows and spaced path spelling.
+    // Build the TOML through serde to preserve Windows and spaced path
+    // spelling.
     let suite_json = serde_json::json!({
         "version": 1,
         "suites": [{

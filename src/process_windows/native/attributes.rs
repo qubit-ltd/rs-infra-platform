@@ -42,13 +42,15 @@ impl Attributes {
     /// to initialize the list.
     pub(super) fn new() -> Result<Self> {
         let mut bytes = 0;
-        // SAFETY: the first call queries the exact attribute-list allocation size.
+        // SAFETY: the first call queries the exact attribute-list allocation
+        // size.
         unsafe {
             InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes);
         }
         ensure!(bytes > 0, "query process attribute allocation failed");
         let mut storage = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
-        // SAFETY: usize storage has pointer alignment and the requested byte capacity.
+        // SAFETY: usize storage has pointer alignment and the requested byte
+        // capacity.
         if unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error()).context("initialize process attributes");
         }
@@ -86,7 +88,8 @@ impl Attributes {
     ///
     /// Returns the Windows error with context if the attribute update fails.
     pub(super) fn set(&mut self, attribute: u32, handles: &[HANDLE]) -> Result<()> {
-        // SAFETY: callers retain each handle array until after CreateProcessW returns.
+        // SAFETY: callers retain each handle array until after CreateProcessW
+        // returns.
         if unsafe {
             UpdateProcThreadAttribute(
                 self.pointer(),

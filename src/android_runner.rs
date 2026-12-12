@@ -127,8 +127,8 @@ fn run_one(context: &RunnerContext, argv: &[String], invocation: &str, local: &P
             Duration::from_secs(120),
         )?;
     }
-    // Verify the actual received bytes using the sync protocol, independently of
-    // shell output.
+    // Verify the actual received bytes using the sync protocol, independently
+    // of shell output.
     let verify = local.join("verify");
     fs::create_dir(&verify)?;
     for name in ["test", "request", "lib", "work"] {
@@ -146,8 +146,8 @@ fn run_one(context: &RunnerContext, argv: &[String], invocation: &str, local: &P
         tree_digest(&stage)? == tree_digest(&verify)?,
         "Android upload integrity mismatch"
     );
-    // Device timeout is authoritative. A host timeout triggers a separate cancel
-    // request.
+    // Device timeout is authoritative. A host timeout triggers a separate
+    // cancel request.
     let execution = helper(
         context,
         "run",
@@ -230,8 +230,8 @@ fn read_context(path: &Path) -> Result<RunnerContext> {
     {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
-        // SAFETY: geteuid has no preconditions and only reads this process's effective
-        // uid.
+        // SAFETY: geteuid has no preconditions and only reads this process's
+        // effective uid.
         ensure!(
             metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() },
             "Android context must be private and owned by the current user"
@@ -680,7 +680,8 @@ fn libraries(context: &RunnerContext, binary: &Path) -> Result<BTreeMap<String, 
                 continue;
             }
             ensure!(seen.insert(name.to_owned()), "duplicate Android dependency resolution");
-            // NDK API-level .so files are linker stubs, never deployable runtimes.
+            // NDK API-level .so files are linker stubs, never deployable
+            // runtimes.
             ensure!(
                 !(library.starts_with(&ndk_root)
                     && library

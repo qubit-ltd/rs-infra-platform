@@ -20,7 +20,8 @@ impl Drop for StopGuard {
     /// This may block. Both operations are best effort and their errors are
     /// discarded during drop.
     fn drop(&mut self) {
-        // Also runs on an unexpected polling or QMP error after ownership was taken.
+        // Also runs on an unexpected polling or QMP error after ownership was
+        // taken.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

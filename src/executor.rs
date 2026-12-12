@@ -331,7 +331,8 @@ pub(crate) fn execute_project_with_factory(
                     continue;
                 }
             };
-            // start can partially allocate an environment, so stop is unconditional.
+            // start can partially allocate an environment, so stop is
+            // unconditional.
             let execution = (|| -> Result<()> {
                 report.environment = Some(backend.start(&context)?);
                 report.commands = backend.execute(suite, &context)?;

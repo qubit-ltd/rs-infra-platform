@@ -228,7 +228,8 @@ fn test_sigterm_cancels_real_cli_and_preserves_final_report() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    // SAFETY: the PID belongs to the live child created and retained by this test.
+    // SAFETY: the PID belongs to the live child created and retained by this
+    // test.
     unsafe {
         libc::kill(child.id().try_into().expect("child PID"), libc::SIGTERM);
     }

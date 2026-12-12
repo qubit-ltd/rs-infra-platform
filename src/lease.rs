@@ -475,7 +475,8 @@ mod tests {
         let root = tempfile::tempdir().expect("inherited lease fixture");
         let first = Lease::acquire(root.path(), "environment-vm").expect("first lease");
         // A concurrent fork temporarily retains the same open file description,
-        // exactly as this duplicated descriptor does, before exec/close completes.
+        // exactly as this duplicated descriptor does, before exec/close
+        // completes.
         let inherited = first.lock.file.try_clone().expect("inherited lease descriptor");
         assert!(Lease::acquire(root.path(), "environment-vm").is_err());
         drop(first);

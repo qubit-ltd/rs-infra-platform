@@ -615,8 +615,8 @@ fn prepare(root: &Path, request: &Request) -> Result<Value> {
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
         Err(error) => return Err(error).context("read existing guest registration"),
     }
-    // Publish the token before allocating artifacts; an unknown allocation remains
-    // pending.
+    // Publish the token before allocating artifacts; an unknown allocation
+    // remains pending.
     let mut registration = Registration {
         internal_id: None,
         token: request.lease_token.clone(),

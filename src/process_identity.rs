@@ -154,8 +154,9 @@ mod platform {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => parse_stat(&stat),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // hidepid can conceal a live process: only ESRCH proves absence.
-                // SAFETY: a positive PID and signal 0 inspect existence without signaling.
+                // hidepid can conceal a live process: only ESRCH proves
+                // absence. SAFETY: a positive PID and signal 0 inspect
+                // existence without signaling.
                 if unsafe { libc::kill(native_pid, 0) } == -1
                     && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
                 {
@@ -179,8 +180,8 @@ mod platform {
     /// The parsed process state, or `Unknown` for malformed or incomplete
     /// input.
     fn parse_stat(stat: &str) -> Observation {
-        // comm can contain whitespace and closing parentheses; fields follow the last
-        // `) `.
+        // comm can contain whitespace and closing parentheses; fields follow
+        // the last `) `.
         let Some((_, fields)) = stat.rsplit_once(") ") else {
             return Observation::Unknown;
         };
@@ -236,7 +237,8 @@ mod platform {
     /// unusable.
     #[must_use]
     pub(super) fn host_id() -> Option<String> {
-        // Use the system utility by absolute path; IOPlatformUUID is the hardware UUID.
+        // Use the system utility by absolute path; IOPlatformUUID is the
+        // hardware UUID.
         let output = Command::new("/usr/sbin/ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
             .output()
@@ -264,8 +266,8 @@ mod platform {
     pub(super) fn boot_id() -> Option<String> {
         let mut bytes = [0_u8; 128];
         let mut length = bytes.len();
-        // SAFETY: the output allocation matches length and this read passes no new
-        // value.
+        // SAFETY: the output allocation matches length and this read passes no
+        // new value.
         let result = unsafe {
             libc::sysctlbyname(
                 c"kern.bootsessionuuid".as_ptr(),
@@ -299,7 +301,8 @@ mod platform {
             return Observation::Unknown;
         }
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        // SAFETY: PROC_PIDTBSDINFO writes proc_bsdinfo and its exact size is supplied.
+        // SAFETY: PROC_PIDTBSDINFO writes proc_bsdinfo and its exact size is
+        // supplied.
         let count = unsafe {
             libc::proc_pidinfo(
                 native_pid,
@@ -363,7 +366,8 @@ mod platform {
         let name: Vec<u16> = "MachineGuid\0".encode_utf16().collect();
         let mut buffer = [0_u16; 128];
         let mut bytes = std::mem::size_of_val(&buffer) as u32;
-        // SAFETY: null-terminated UTF-16 names and a correctly sized writable buffer.
+        // SAFETY: null-terminated UTF-16 names and a correctly sized writable
+        // buffer.
         let result = unsafe {
             RegGetValueW(
                 HKEY_LOCAL_MACHINE,
@@ -390,8 +394,9 @@ mod platform {
     /// Always `None`; process creation identity is used instead.
     #[must_use]
     pub(super) fn boot_id() -> Option<String> {
-        // Windows has no public stable per-boot UUID API. Exact process creation time
-        // still permits recovery without guessing a boot time from adjustable clocks.
+        // Windows has no public stable per-boot UUID API. Exact process
+        // creation time still permits recovery without guessing a boot time
+        // from adjustable clocks.
         None
     }
 
@@ -408,11 +413,12 @@ mod platform {
         if pid == 0 {
             return Observation::Unknown;
         }
-        // SAFETY: OpenProcess accepts a numeric PID and returns an owned handle.
+        // SAFETY: OpenProcess accepts a numeric PID and returns an owned
+        // handle.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
         if handle.is_null() {
-            // pid zero was excluded; invalid parameter for these valid flags means absent
-            // PID.
+            // pid zero was excluded; invalid parameter for these valid flags
+            // means absent PID.
             return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
                 Observation::Dead
             } else {
@@ -423,7 +429,8 @@ mod platform {
         let mut exited = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        // SAFETY: retain the same process handle for creation identity and exit status.
+        // SAFETY: retain the same process handle for creation identity and exit
+        // status.
         let observation = unsafe {
             if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
                 Observation::Unknown
@@ -437,8 +444,8 @@ mod platform {
                 }
             }
         };
-        // SAFETY: this handle was returned successfully by OpenProcess, and is no
-        // longer used.
+        // SAFETY: this handle was returned successfully by OpenProcess, and is
+        // no longer used.
         unsafe { CloseHandle(handle) };
         observation
     }

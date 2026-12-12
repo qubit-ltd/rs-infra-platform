@@ -87,8 +87,8 @@ impl HostConfig {
                 "{name} must be a table"
             );
         }
-        // Constructors validate schemas only; probes and environment startup stay
-        // in the coordinator even for settings of an unselected backend.
+        // Constructors validate schemas only; probes and environment startup
+        // stay in the coordinator even for settings of an unselected backend.
         crate::backend::windows::WindowsBackend::from_table(settings.windows.as_ref())?;
         crate::backend::android::AndroidBackend::from_table(settings.android.as_ref())?;
         Ok(settings)

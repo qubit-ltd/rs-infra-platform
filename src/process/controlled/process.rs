@@ -90,7 +90,8 @@ impl Process {
     /// # Errors
     /// Returns channel setup, spawn, or watchdog handshake failures.
     pub(in crate::process) fn spawn(command: &mut Command) -> Result<Self> {
-        // Standard UnixStream creation sets CLOEXEC, including for concurrent spawns.
+        // Standard UnixStream creation sets CLOEXEC, including for concurrent
+        // spawns.
         let (monitor, lifetime) = UnixStream::pair().context("create process lifetime channel")?;
         let (acknowledgement, ready) = UnixStream::pair().context("create watchdog acknowledgement channel")?;
         acknowledgement.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -98,16 +99,16 @@ impl Process {
         let lifetime_fd = lifetime.as_raw_fd();
         let acknowledgement_fd = acknowledgement.as_raw_fd();
         let ready_fd = ready.as_raw_fd();
-        // Evaluated before fork; the fallback close loop must not query Rust state.
-        // SAFETY: sysconf has no pointer arguments or side effects on process
-        // descriptors.
+        // Evaluated before fork; the fallback close loop must not query Rust
+        // state. SAFETY: sysconf has no pointer arguments or side effects on
+        // process descriptors.
         let descriptor_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         anyhow::ensure!(
             descriptor_limit > 0 && descriptor_limit <= i32::MAX as libc::c_long,
             "cannot determine watchdog descriptor limit"
         );
-        // SAFETY: pre_exec and watchdog operations are restricted to async-signal-safe
-        // libc operations and stack values.
+        // SAFETY: pre_exec and watchdog operations are restricted to
+        // async-signal-safe libc operations and stack values.
         unsafe {
             command.process_group(0).pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
@@ -174,7 +175,8 @@ impl Process {
     /// Returns an error if the operating system cannot observe child exit.
     pub(in crate::process) fn poll_exit(&mut self) -> Result<bool> {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: only observes our unreaped child, keeping its PID/PGID reserved.
+        // SAFETY: only observes our unreaped child, keeping its PID/PGID
+        // reserved.
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -217,7 +219,8 @@ impl Process {
             self.stopped = true;
             return Ok(());
         }
-        // A missing/dead watchdog is an error, but still stop the controlled tree.
+        // A missing/dead watchdog is an error, but still stop the controlled
+        // tree.
         self.kill_group()?;
         acknowledgement.context("wait for process watchdog termination acknowledgement")?;
         anyhow::ensure!(message == [2], "invalid process watchdog acknowledgement");

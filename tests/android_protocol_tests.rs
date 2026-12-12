@@ -509,7 +509,8 @@ sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
     }
     fn backend_command(fixture: &Fixture, args: &[&str]) -> Output {
         let mut command = fixture.command("", &[]);
-        // The base fixture's environment is shared, but its runner argv is replaced.
+        // The base fixture's environment is shared, but its runner argv is
+        // replaced.
         command = {
             let mut c = Command::new(env!("CARGO_BIN_EXE_rs-infra-platform"));
             c.envs(
@@ -878,7 +879,8 @@ sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
         let after: serde_json::Value =
             serde_json::from_slice(&fs::read(&record_path).expect("recovered record")).expect("recovered JSON");
         let confirmed = invocation.join("group-stopped").is_file();
-        // Always stop this generated device test even when the regression is RED.
+        // Always stop this generated device test even when the regression is
+        // RED.
         let rescue = Command::new(helper_binary())
             .args([
                 "cancel",
@@ -1326,7 +1328,8 @@ while True: time.sleep(.02)
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).expect("registration")).expect("JSON");
         assert!(value["owned_stop_pending"].as_bool().expect("pending"));
         assert_eq!(value["bootstrap"], "not_started");
-        // A guest-cleaned receipt must never suppress the independent owner-stop state.
+        // A guest-cleaned receipt must never suppress the independent
+        // owner-stop state.
         fs::write(
             path.parent().expect("entry").join("android-session.cleaned"),
             "guest already cleaned",

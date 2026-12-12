@@ -102,7 +102,8 @@ fn test_process_fixture() {
                 .env("PLATFORM_PROCESS_MODE", "zero")
                 .spawn()
                 .expect("spawn owned child");
-            // A program is allowed to reap all of its own children without hidden waiters.
+            // A program is allowed to reap all of its own children without
+            // hidden waiters.
             let mut status = 0;
             while unsafe { waitpid(-1, &mut status, 0) } > 0 {}
             std::process::exit(0);
@@ -464,7 +465,8 @@ fn test_controller_sigkill_stops_real_grandchild() {
         .expect("heartbeat retained")
         .modified()
         .expect("heartbeat time");
-    // Always stop this test's own controlled tree, including the expected RED run.
+    // Always stop this test's own controlled tree, including the expected RED
+    // run.
     let group: i32 = fs::read_to_string(directory.path().join("tree.pid"))
         .expect("read controlled group identity")
         .parse()

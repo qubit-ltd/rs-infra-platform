@@ -128,8 +128,8 @@ fn remove_owned_artifacts(record: &mut RunRecord) -> Result<()> {
         record.cleanup_directory_identity = Some(identity);
         record.persist()?;
         remove_contents(&run, record.lease.as_ref().context("missing cleanup lease")?, true)?;
-        // Journal the narrow empty-root phase before unlinking the final ownership
-        // marker.
+        // Journal the narrow empty-root phase before unlinking the final
+        // ownership marker.
         record.marker_removal_pending = true;
         record.persist()?;
         run.remove_file(OWNER_MARKER)?;
@@ -348,8 +348,8 @@ mod tests {
         run.pending_guest.push(run.report_dir());
         finish_run(&mut run).expect("record unconfirmed stop");
         assert_eq!(run.state, RunState::CleanupPending);
-        // A confirmed different boot proves the registered owned process tree cannot
-        // survive.
+        // A confirmed different boot proves the registered owned process tree
+        // cannot survive.
         run.boot_id = Some("previous-boot-session-fixture".to_owned());
         run.persist().expect("simulate previous boot registration");
         run.lease.take();

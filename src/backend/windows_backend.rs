@@ -290,8 +290,8 @@ impl WindowsBackend {
             uuid: uuid.clone(),
         });
         self.owned_stop_pending = true;
-        // A crash between spawn and recording PID/start is explicitly unknown, never
-        // borrowed.
+        // A crash between spawn and recording PID/start is explicitly unknown,
+        // never borrowed.
         self.persist_session(context)?;
         let block = json!({"driver":"qcow2","node-name":"disk","discard":"unmap","file":{"driver":"file","filename":settings.image}}).to_string();
         let spawned = Command::new(&settings.qemu)
@@ -524,15 +524,16 @@ impl WindowsBackend {
         }
         let owned = self.owned.as_ref().context("missing owned VM registration")?;
         let pid = owned.pid.context("missing owned VM PID")?;
-        // SAFETY: pidfd_open returns a new owned descriptor for the observed process.
+        // SAFETY: pidfd_open returns a new owned descriptor for the observed
+        // process.
         let raw = unsafe { syscall(SYS_pidfd_open, pid, 0) };
         ensure!(
             raw >= 0,
             "cannot obtain stable owned QEMU process handle: {}",
             std::io::Error::last_os_error()
         );
-        // SAFETY: the successful syscall returned a new descriptor owned by this
-        // function.
+        // SAFETY: the successful syscall returned a new descriptor owned by
+        // this function.
         let process = unsafe { OwnedFd::from_raw_fd(raw as i32) };
         // Recheck after opening: the handle never signals a later reused PID.
         match self.owned_alive()? {
@@ -556,8 +557,8 @@ impl WindowsBackend {
             self.stopped()?;
             bail!("recovered Windows normal shutdown unconfirmed; QEMU forcibly stopped");
         }
-        // SAFETY: pidfd_send_signal targets only the process held by this stable
-        // handle.
+        // SAFETY: pidfd_send_signal targets only the process held by this
+        // stable handle.
         let result = unsafe {
             syscall(
                 SYS_pidfd_send_signal,
@@ -1226,11 +1227,12 @@ impl Drop for WindowsBackend {
 #[cfg(target_os = "linux")]
 fn kvm_probe() -> Result<()> {
     let kvm = fs::OpenOptions::new().read(true).write(true).open("/dev/kvm")?;
-    // SAFETY: KVM_CREATE_VM takes an integer machine type and returns a fresh owned
-    // fd.
+    // SAFETY: KVM_CREATE_VM takes an integer machine type and returns a fresh
+    // owned fd.
     let descriptor = unsafe { ioctl(kvm.as_raw_fd(), 0xae01, 0) };
     ensure!(descriptor >= 0, "KVM_CREATE_VM: {}", std::io::Error::last_os_error());
-    // SAFETY: this successful ioctl returned a new fd, owned by this probe only.
+    // SAFETY: this successful ioctl returned a new fd, owned by this probe
+    // only.
     drop(unsafe { OwnedFd::from_raw_fd(descriptor) });
     Ok(())
 }
@@ -1942,7 +1944,8 @@ print(json.dumps({'protocol_version':1,'request_id':r['request_id'],'run_id':r['
                 };
                 writeln!(stream, "{}", json!({"return":payload,"id":"command"})).expect("QMP operation response");
                 if execute == "system_powerdown" {
-                    // SAFETY: pid names the child created by this test and still held above.
+                    // SAFETY: pid names the child created by this test and
+                    // still held above.
                     unsafe {
                         kill(pid as pid_t, SIGTERM);
                     }
@@ -2086,7 +2089,8 @@ s.close();pathlib.Path(path).unlink()
         if recovery.is_err()
             && let Some(pid) = session["owned"]["pid"].as_u64()
         {
-            // SAFETY: this failure cleanup targets only the recorded fake-QEMU test child.
+            // SAFETY: this failure cleanup targets only the recorded fake-QEMU
+            // test child.
             unsafe {
                 kill(pid as pid_t, SIGKILL);
             }
@@ -2097,7 +2101,8 @@ s.close();pathlib.Path(path).unlink()
         if session["owned_stop_pending"] != false
             && let Some(pid) = session["owned"]["pid"].as_u64()
         {
-            // SAFETY: dispose only this test's fake-QEMU process after a failing assertion.
+            // SAFETY: dispose only this test's fake-QEMU process after a
+            // failing assertion.
             unsafe {
                 kill(pid as pid_t, SIGKILL);
             }

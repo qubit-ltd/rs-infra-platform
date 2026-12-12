@@ -55,8 +55,8 @@ fn discover_roots(project: &Path) -> Result<Vec<PathBuf>> {
     ensure!(project.join("Cargo.toml").is_file(), "source project has no Cargo.toml");
     let mut visited = BTreeSet::new();
     let mut queue = vec![project.to_owned()];
-    // Cargo workspace inheritance may refer to dependencies declared in an ancestor
-    // manifest.
+    // Cargo workspace inheritance may refer to dependencies declared in an
+    // ancestor manifest.
     for parent in project.ancestors().skip(1) {
         let manifest = parent.join("Cargo.toml");
         if manifest.is_file() {

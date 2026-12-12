@@ -483,7 +483,8 @@ fn probe_native_shell(context: &SessionContext, root: &Path, label: &str, deadli
 #[must_use]
 fn operating_system_version() -> String {
     let mut name = MaybeUninit::<utsname>::uninit();
-    // SAFETY: uname initializes the complete, correctly aligned utsname on success.
+    // SAFETY: uname initializes the complete, correctly aligned utsname on
+    // success.
     if unsafe { uname(name.as_mut_ptr()) } != 0 {
         return format!(
             "{}: version unavailable ({})",

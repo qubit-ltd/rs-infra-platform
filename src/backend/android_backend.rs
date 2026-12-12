@@ -572,8 +572,8 @@ impl AndroidBackend {
         let registration = read_registration(path)?;
         let runner = self.runner.as_ref().context("Android session missing")?;
         let remote = android_runner::device_root(runner);
-        // The marker exists before upload/chmod/init, so every later bootstrap phase
-        // can retry.
+        // The marker exists before upload/chmod/init, so every later bootstrap
+        // phase can retry.
         let verify = format!(
             "test ! -L {remote} && test ! -L {remote}/.owner && test \"$(cat {remote}/.owner)\" = {}",
             runner.token
@@ -645,8 +645,8 @@ impl AndroidBackend {
             OsString::from(format!("CARGO_TARGET_{}_LINKER", target_key.to_ascii_uppercase())),
             self.linker(false)?.into_os_string(),
         );
-        // Cargo string runners split on spaces. Use its TOML array override for paths
-        // containing spaces.
+        // Cargo string runners split on spaces. Use its TOML array override for
+        // paths containing spaces.
         let runner_array = TomlValue::Array(vec![
             TomlValue::String(executable.to_string_lossy().into_owned()),
             TomlValue::String("android-runner".into()),

@@ -448,8 +448,9 @@ fn run_invocation(directory: &Path) -> io::Result<()> {
     let stdout = File::create(directory.join("stdout"))?;
     let stderr = File::create(directory.join("stderr"))?;
     // adbd sends SIGHUP to the direct shell on transport loss. The supervisor
-    // must outlive that connection so device timeout/cancel remains authoritative.
-    // SAFETY: SIG_IGN is the platform-defined handler value 1 for SIGHUP.
+    // must outlive that connection so device timeout/cancel remains
+    // authoritative. SAFETY: SIG_IGN is the platform-defined handler value 1
+    // for SIGHUP.
     unsafe {
         signal(1, 1);
     }
@@ -457,8 +458,8 @@ fn run_invocation(directory: &Path) -> io::Result<()> {
     let intent = File::create(directory.join("execution-intent"))?;
     intent.sync_all()?;
     let mut limits = RLimit { current: 0, maximum: 0 };
-    // RLIMIT_NOFILE=7 and rlim_t=unsigned long are fixed by Linux/Bionic's resource
-    // ABI.
+    // RLIMIT_NOFILE=7 and rlim_t=unsigned long are fixed by Linux/Bionic's
+    // resource ABI.
     if unsafe { getrlimit(7, &mut limits) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -476,8 +477,8 @@ fn run_invocation(directory: &Path) -> io::Result<()> {
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0);
-    // SAFETY: resetting a signal handler is async-signal-safe in the child before
-    // exec.
+    // SAFETY: resetting a signal handler is async-signal-safe in the child
+    // before exec.
     unsafe {
         command.pre_exec(move || {
             signal(1, 0);
@@ -486,8 +487,9 @@ fn run_invocation(directory: &Path) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
             if anchor == 0 {
-                // Includes Rust's post-fork exec-error pipe, which did not exist
-                // when pre_exec was registered. Retaining it would deadlock spawn.
+                // Includes Rust's post-fork exec-error pipe, which did not
+                // exist when pre_exec was registered. Retaining it would
+                // deadlock spawn.
                 for fd in 1..descriptor_limit {
                     if fd != read_fd {
                         close(fd);
@@ -574,13 +576,13 @@ fn supervise_child(
         }
         thread::sleep(Duration::from_millis(10));
     }
-    // The group is owned by this invocation. Ordinary descendants are stopped on
-    // success too. SAFETY: negative child pid addresses the dedicated process
-    // group created before exec.
+    // The group is owned by this invocation. Ordinary descendants are stopped
+    // on success too. SAFETY: negative child pid addresses the dedicated
+    // process group created before exec.
     stop_group(group, 15)?;
     thread::sleep(Duration::from_millis(100));
-    // SAFETY: the same owned process group may contain descendants after its leader
-    // exits.
+    // SAFETY: the same owned process group may contain descendants after its
+    // leader exits.
     stop_group(group, 9)?;
     wait_group_stopped(group)?;
     let mut stopped = File::create(directory.join("group-stopped"))?;

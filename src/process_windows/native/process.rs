@@ -156,8 +156,9 @@ impl Process {
             job: name.clone(),
         };
         let name = terminated(OsStr::new(&name))?;
-        // SAFETY: the job handle is non-inheritable. A random global name permits owned
-        // retries across controller sessions; a preexisting object is never reused.
+        // SAFETY: the job handle is non-inheritable. A random global name
+        // permits owned retries across controller sessions; a preexisting
+        // object is never reused.
         unsafe {
             SetLastError(0);
         }
@@ -196,8 +197,8 @@ impl Process {
         startup.StartupInfo.hStdError = handles[2];
         startup.lpAttributeList = attributes.pointer();
         let mut info = PROCESS_INFORMATION::default();
-        // SAFETY: every mutable/immutable UTF16 buffer and attribute array remains
-        // alive; JOB_LIST associates containment before any user
+        // SAFETY: every mutable/immutable UTF16 buffer and attribute array
+        // remains alive; JOB_LIST associates containment before any user
         // instruction can execute. Only the three explicitly listed stdio
         // handles are inherited, never the job ownership handle.
         let created = unsafe {
