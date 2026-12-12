@@ -9,6 +9,7 @@
 
 mod backend;
 mod cleanup_policy_tests;
+pub(crate) mod executor_tests;
 mod lease_tests;
 mod plan_tests;
 mod process_identity_tests;

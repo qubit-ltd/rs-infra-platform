@@ -1136,6 +1136,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::scan_results;
+    use crate::tests::executor_tests::assert_process_guard;
+    use crate::tests::executor_tests::failing_execution_backend;
+    use crate::tests::executor_tests::run_isolated_executor_fixture;
     #[cfg(unix)]
     use crate::tests::process_tests::spec;
 
@@ -1155,6 +1158,42 @@ mod tests {
         let encoded = to_value(identity).expect("serialize retained identity");
         assert_eq!(encoded["job"], "fixture-job");
         assert!(!super::tree_stop_failed(&anyhow!("unrelated execution error")));
+    }
+
+    #[test]
+    fn test_executor_keeps_artifacts_when_process_stop_is_unconfirmed() {
+        run_isolated_executor_fixture("process::tests::test_unconfirmed_stop_fixture");
+    }
+
+    #[test]
+    #[ignore = "executed with isolated machine settings by the process guard test"]
+    fn test_unconfirmed_stop_fixture() {
+        fn identity() -> super::StopIdentity {
+            super::StopIdentity::Windows {
+                host: "fixture-host".into(),
+                job: "fixture-job".into(),
+            }
+        }
+
+        assert_process_guard(
+            "known-process",
+            |platform, _, _| {
+                let error = anyhow!("fixture could not confirm termination").context(super::TreeStopFailed {
+                    identity: Some(identity()),
+                });
+                Ok(failing_execution_backend(platform, error))
+            },
+            Some(identity()),
+        );
+        assert_process_guard(
+            "unknown-process",
+            |platform, _, _| {
+                let error =
+                    anyhow!("fixture could not identify tree").context(super::TreeStopFailed { identity: None });
+                Ok(failing_execution_backend(platform, error))
+            },
+            None,
+        );
     }
 
     #[cfg(unix)]

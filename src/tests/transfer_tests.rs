@@ -44,6 +44,34 @@ fn test_windows_manifest_rejects_unsafe_names_and_aliases() {
 }
 
 #[test]
+fn test_windows_manifest_rejects_device_aliases_and_accepts_similar_filenames() {
+    for name in ["nested/com1.log", "lpt².txt", "CONOUT$.log"] {
+        let error = validate_manifest(&[file(name)]).expect_err("reserved device alias");
+        assert!(error.to_string().contains("Windows reserved"), "{name}: {error}");
+    }
+    validate_manifest(&[file("nested/com10.log"), file("lpt0.txt"), file("console.log")])
+        .expect("similar names are normal files");
+}
+
+#[test]
+fn test_windows_manifest_requires_a_sha256_digest_for_each_file() {
+    for digest in ["00".repeat(31), format!("{}g", "0".repeat(63))] {
+        let entry = Entry {
+            digest,
+            ..file("artifact.bin")
+        };
+        let error = validate_manifest(&[entry]).expect_err("invalid SHA-256");
+        assert_eq!(error.to_string(), "invalid file digest");
+    }
+    let entry = Entry {
+        directory: true,
+        digest: String::new(),
+        ..file("artifacts")
+    };
+    validate_manifest(&[entry]).expect("directories have no file bytes to hash");
+}
+
+#[test]
 fn test_manifest_recurses_and_hashes_snapshot_files() {
     let root = tempfile::tempdir().expect("snapshot root");
     fs::create_dir(root.path().join("nested")).expect("nested directory");

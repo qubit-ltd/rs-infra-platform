@@ -182,6 +182,7 @@ if args[0]=='shell':
     assert words[0].startswith('/data/local/tmp/rs-infra-platform/') and words[0].endswith('/supervisor')
     if mode=='bootstrap-init-fail' and op=='init': sys.exit(1)
     if mode=='transport' and op=='run': sys.exit(1)
+    if mode=='cancel-disconnected' and op in ('run','cancel'): sys.exit(1)
     if mode=='clean-fail' and op=='clean': sys.exit(1)
     env=dict(os.environ,RS_INFRA_ANDROID_DEVICE_BASE=str(base))
     status=subprocess.call([os.environ['FIXTURE_HELPER']]+words[1:],env=env)
@@ -194,6 +195,12 @@ if args[0]=='push':
     if args[2].endswith('/'): dest=dest/source.name
 elif args[0]=='pull':
     source=local(args[1]); dest=pathlib.Path(args[2])
+    if mode=='missing-result' and source.name=='result': sys.exit(1)
+    if mode=='missing-stdout' and source.name=='stdout': sys.exit(1)
+    if mode=='changed-upload' and source.name=='request':
+        dest.write_bytes(source.read_bytes()+b'changed');sys.exit(0)
+    if source.name=='result' and (base.parent/'result-override').exists():
+        shutil.copyfile(base.parent/'result-override',dest);sys.exit(0)
 else: raise AssertionError(args)
 if not source.exists(): sys.exit(1)
 if source.is_dir(): shutil.copytree(source,dest,dirs_exist_ok=True)
@@ -472,6 +479,7 @@ shutil.copyfile(os.environ['FIXTURE_HELPER'],sys.argv[sys.argv.index('-o')+1])
             r#"#!/usr/bin/env python3
 import sys,os,tomllib,subprocess
 args=sys.argv[1:]
+if args==['--version']: print('cargo 1.100.1 (fixture)'); sys.exit(0)
 assert args[args.index('--target')+1]=='x86_64-linux-android'
 assert os.environ['CC_x86_64_linux_android'].endswith('x86_64-linux-android35-clang')
 config=tomllib.loads(args[args.index('--config')+1])
@@ -610,6 +618,135 @@ sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
                 "invalid context must fail before any transport call"
             );
         }
+    }
+
+    #[test]
+    fn test_runner_rejects_context_with_invalid_identity_time_limit_or_paths() {
+        for (key, value, expected) in [
+            ("run_id", json!("nested/run"), "identity invalid"),
+            ("token", json!("a".repeat(63)), "identity invalid"),
+            ("timeout_seconds", json!(0), "timeout out of range"),
+            ("timeout_seconds", json!(86401), "timeout out of range"),
+            ("adb", json!("platform-tools/adb"), "paths must be absolute"),
+            ("data", json!(["../outside"]), "relative"),
+        ] {
+            let fixture = Fixture::new("ok");
+            let mut context: serde_json::Value =
+                serde_json::from_slice(&fs::read(&fixture.context).expect("context")).expect("JSON");
+            context[key] = value;
+            fs::write(&fixture.context, serde_json::to_vec(&context).expect("encode")).expect("write invalid context");
+            let output = fixture.run("exit 0", &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && stderr.contains(expected), "{key}: {stderr}");
+            assert!(!fixture.adb_log.exists(), "{key}: invalid context must never reach ADB");
+        }
+    }
+
+    #[test]
+    fn test_runner_rejects_malformed_or_inconsistent_device_results() {
+        for (result, expected) in [
+            ("INVALID\n", "result protocol mismatch"),
+            ("RSPAD001\nspawn\nENOEXEC\n", "device spawn failed: ENOEXEC"),
+            ("RSPAD001\nexit\n0\n0\n", "result is incomplete"),
+            ("RSPAD001\nexit\nnot-an-exit\n0\n0\n0\n", "invalid Android exit code"),
+            ("RSPAD001\nexit\n0\nnot-a-signal\n0\n0\n", "invalid Android signal"),
+            ("RSPAD001\nexit\n0\n15\n0\n0\n", "inconsistent Android exit/signal"),
+            ("RSPAD001\nexit\n0\n0\n0\n2\n", "invalid Android result flags"),
+            ("RSPAD001\nexit\n-1\n15\n0\n1\n", "device test cancelled"),
+        ] {
+            let fixture = Fixture::new("ok");
+            fs::write(fixture.root.path().join("result-override"), result).expect("write device result fixture");
+            let output = fixture.run("exit 0", &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains(expected),
+                "{result:?}: {stderr}"
+            );
+            let has_record = fs::read_dir(fixture.root.path().join("reports"))
+                .expect("reports")
+                .any(|entry| {
+                    entry
+                        .expect("entry")
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "json")
+                });
+            assert_eq!(has_record, expected == "device test cancelled", "{result:?}");
+        }
+    }
+
+    #[test]
+    fn test_runner_reports_missing_result_logs_and_unconfirmed_cancellation() {
+        for (mode, expected) in [
+            ("missing-result", "supervisor result missing"),
+            ("missing-stdout", "archive Android device logs"),
+            ("changed-upload", "upload integrity mismatch"),
+            ("cancel-disconnected", "cancellation unconfirmed"),
+        ] {
+            let fixture = Fixture::new(mode);
+            let output = fixture.run("exit 0", &[]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains(expected),
+                "{mode}: {stderr}"
+            );
+            let argv = fs::read_to_string(&fixture.adb_log).expect("ADB log");
+            assert!(
+                argv.contains(" cancel test-run "),
+                "{mode}: expected cancellation in {argv}"
+            );
+            if mode == "changed-upload" {
+                assert!(!argv.contains(" run test-run "), "changed upload must not execute");
+            }
+        }
+    }
+
+    #[test]
+    fn test_runner_checks_elf_machine_class_and_endianness_before_deployment() {
+        for (offset, value, expected) in [
+            (0, 0, "not a little-endian ELF"),
+            (5, 2, "not a little-endian ELF"),
+            (4, 1, "ELF ABI does not match"),
+            (18, 183, "ELF ABI does not match"),
+        ] {
+            let fixture = Fixture::new("ok");
+            let mut header = [0; 20];
+            header[..4].copy_from_slice(b"\x7fELF");
+            header[4] = 2;
+            header[5] = 1;
+            header[18] = 62;
+            header[offset] = value;
+            let binary = fixture.root.path().join("test-program");
+            fs::write(&binary, header).expect("write invalid ELF header");
+            let output = Command::new(env!("CARGO_BIN_EXE_rs-infra-platform"))
+                .arg("android-runner")
+                .arg(binary)
+                .env("RS_INFRA_ANDROID_CONTEXT", &fixture.context)
+                .output()
+                .expect("invoke runner with invalid program");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains(expected),
+                "{offset}: {stderr}"
+            );
+            assert!(!fixture.adb_log.exists(), "invalid ELF must not reach ADB");
+        }
+    }
+
+    #[test]
+    fn test_runner_never_follows_symlinks_in_staged_project_data() {
+        let fixture = Fixture::new("ok");
+        let outside = fixture.root.path().join("outside-project");
+        fs::write(&outside, "not part of staged project data").expect("write external file");
+        let link = fixture.root.path().join("project/assets/sub/outside");
+        std::os::unix::fs::symlink(&outside, &link).expect("link outside project");
+        let output = fixture.run("exit 0", &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("data symlinks are unsupported"),
+            "{stderr}"
+        );
+        assert!(!fixture.adb_log.exists(), "unsafe staging must never reach ADB");
     }
 
     #[test]
@@ -841,6 +978,121 @@ sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
             text.contains("emulator missing"),
             "legal AVD name must reach configured tool probe: {text}"
         );
+    }
+
+    #[test]
+    fn test_doctor_rejects_invalid_android_machine_settings_before_probing_tools() {
+        for (setting, expected) in [
+            ("sdk_root = 'relative/sdk'", "sdk_root must be absolute"),
+            ("ndk_version = '../ndk'", "invalid Android NDK version"),
+            ("avd = 'second-device'", "exactly one"),
+            ("serial = 'emulator/5580'", "invalid Android serial"),
+            ("avd_home = 'relative/avd'", "avd_home must be absolute"),
+            ("api = 36", "tested NDK range"),
+            ("emulator_port = 5555", "even console port"),
+            ("boot_timeout_seconds = 0", "boot timeout"),
+            ("cargo = ''", "cargo program missing"),
+            ("abi = 'riscv64'", "unsupported Android ABI"),
+        ] {
+            let fixture = backend_fixture("ok");
+            let machine = fixture.root.path().join("machine.toml");
+            let original = fs::read_to_string(&machine).expect("machine settings");
+            let key = setting.split_once(" = ").expect("override key").0;
+            let mut updated = original
+                .lines()
+                .filter(|line| line.split_once('=').is_none_or(|(name, _)| name.trim() != key))
+                .collect::<Vec<_>>()
+                .join("\n");
+            updated.push_str(&format!("\n{setting}\n"));
+            fs::write(machine, updated).expect("override machine settings");
+            let output = backend_command(&fixture, &["doctor"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains(expected),
+                "{setting}: {stderr}"
+            );
+            assert!(
+                !fixture.adb_log.exists(),
+                "{setting}: invalid settings must never reach ADB"
+            );
+        }
+    }
+
+    #[test]
+    fn test_doctor_rejects_missing_mismatched_or_unusable_ndk_components() {
+        let version_path = "sdk/ndk/27.3.13750724/source.properties";
+        let llvm_path = "sdk/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64";
+        for (path, content, expected) in [
+            (version_path.to_owned(), None, "read configured NDK source.properties"),
+            (
+                version_path.to_owned(),
+                Some("# unrelated property\nPkg.Revision = 26.0\n"),
+                "configured Android NDK version mismatch",
+            ),
+            (
+                format!("{llvm_path}/bin/x86_64-linux-android35-clang++"),
+                None,
+                "configured Android tool missing",
+            ),
+            (
+                format!("{llvm_path}/sysroot/usr/lib/x86_64-linux-android/35"),
+                None,
+                "system library directory missing",
+            ),
+            (
+                "sdk/platform-tools/adb".to_owned(),
+                Some("#!/bin/sh\nexit 1\n"),
+                "adb version probe failed",
+            ),
+        ] {
+            let fixture = backend_fixture("ok");
+            let path = fixture.root.path().join(path);
+            match content {
+                Some(text) => fs::write(path, text).expect("replace tool or metadata"),
+                None if path.is_dir() => fs::remove_dir(path).expect("remove sysroot directory"),
+                None => fs::remove_file(path).expect("remove tool or metadata"),
+            }
+            let output = backend_command(&fixture, &["doctor"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && stderr.contains(expected), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn test_doctor_checks_owned_avd_image_abi_and_api_before_launching() {
+        let avd_path = "avd/fixture_x86_64.avd/config.ini";
+        let image_path = "sdk/system-images/test/source.properties";
+        for (path, content, expected) in [
+            (avd_path, None, "read configured AVD config.ini"),
+            (avd_path, Some("abi.type=arm64-v8a\n"), "AVD ABI does not match"),
+            (avd_path, Some("abi.type=x86_64\n"), "AVD image.sysdir.1 missing"),
+            (image_path, None, "read Android image source.properties"),
+            (
+                image_path,
+                Some("AndroidVersion.ApiLevel=34\n"),
+                "AVD image API is lower",
+            ),
+            (image_path, Some("AndroidVersion.ApiLevel=35\n"), "android: ready"),
+        ] {
+            let fixture = owned_fixture("owned-ready");
+            let path = fixture.root.path().join(path);
+            match content {
+                Some(text) => fs::write(path, text).expect("replace AVD or image metadata"),
+                None => fs::remove_file(path).expect("remove AVD or image metadata"),
+            }
+            let output = backend_command(&fixture, &["doctor"]);
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.success(), expected == "android: ready", "{diagnostics}");
+            assert!(diagnostics.contains(expected), "{diagnostics}");
+            assert!(
+                !fixture.root.path().join("emulator.pid").exists(),
+                "doctor must never launch an AVD"
+            );
+        }
     }
     #[test]
     fn test_available_device_logs_survive_transport_failure_after_test_completion() {

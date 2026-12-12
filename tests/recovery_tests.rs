@@ -20,6 +20,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 use tempfile::TempDir;
 
 const FAULT_SOURCE: &str = r#"
@@ -341,6 +343,65 @@ fn test_explicit_cleanup_preserves_unconfirmed_process_tree_artifacts() {
 }
 
 #[test]
+fn test_explicit_cleanup_rejects_invalid_process_recovery_metadata() {
+    let fixture = fixture(60);
+    let output = check(fixture.path(), "", &["--no-cleanup"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (report_dir, summary) = report(fixture.path());
+    let id = summary["run_id"].as_str().expect("retained id");
+    let retained = Path::new(summary["retained_path"].as_str().expect("retained artifacts"));
+    let record_path = fixture.path().join("store/records").join(format!("{id}.json"));
+    let metadata = b"incomplete process identity";
+    let digest: String = Sha256::digest(metadata)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    fs::write(report_dir.join("entry-0/process-stop-0.json"), metadata).expect("fixture process metadata");
+
+    for (registration, message) in [
+        (
+            format!("entry-0/../process-stop-0.json:sha256={digest}"),
+            "invalid process identity relative path",
+        ),
+        (
+            format!("entry-0/summary.json:sha256={digest}"),
+            "invalid process identity filename",
+        ),
+        (
+            "entry-0/process-stop-0.json:sha256=incorrect".to_owned(),
+            "registered process identity digest mismatch",
+        ),
+        (
+            format!("entry-0/process-stop-0.json:sha256={digest}"),
+            "parse registered process stop identity",
+        ),
+    ] {
+        let mut record: Value =
+            serde_json::from_slice(&fs::read(&record_path).expect("registered record")).expect("record JSON");
+        record["environments"] =
+            serde_json::json!([{ "key": format!("process-tree:{registration}"), "owned": true, "stopped": false }]);
+        fs::write(
+            &record_path,
+            serde_json::to_vec(&record).expect("serialize process guard"),
+        )
+        .expect("set fixture process guard");
+
+        let output = command(fixture.path())
+            .args(["clean", "--run", id])
+            .output()
+            .expect("retry process cleanup");
+        assert!(!output.status.success(), "{registration}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(retained.is_dir(), "unverified process identity must keep artifacts");
+        let record: Value =
+            serde_json::from_slice(&fs::read(&record_path).expect("pending record")).expect("record JSON");
+        assert_eq!(record["state"], "cleanup-pending");
+        assert_eq!(record["environments"][0]["stopped"], false);
+    }
+}
+
+#[test]
 fn test_next_check_stops_interrupted_no_cleanup_run_without_removing_files() {
     for state in ["active", "cleanup-pending"] {
         let fixture = fixture(60);
@@ -392,8 +453,6 @@ fn test_registered_stopped_process_identity_allows_safe_same_boot_cleanup() {
         "group": i32::MAX, "leader": { "pid": i32::MAX, "start": "fixture-leader" },
         "anchor": { "pid": i32::MAX-1, "start": "fixture-anchor" }
     });
-    use sha2::Digest;
-    use sha2::Sha256;
     let bytes = serde_json::to_vec(&identity).expect("serialize stop identity");
     let digest: String = Sha256::digest(&bytes)
         .iter()

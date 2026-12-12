@@ -1487,6 +1487,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::process::Command;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
@@ -1508,6 +1509,7 @@ mod tests {
     use super::WindowsBackend;
     use super::qmp;
     use crate::backend::Backend;
+    use crate::guest::CHUNK;
     use crate::model::CleanupPolicy;
     use crate::model::RunId;
     use crate::model::SessionContext;
@@ -1546,6 +1548,188 @@ mod tests {
             cleanup: CleanupPolicy::Enabled,
         };
         (backend, context)
+    }
+
+    #[test]
+    fn test_upload_sends_manifest_chunks_and_seal_in_order() {
+        let root = tempdir().expect("snapshot fixture");
+        let script = r#"import json, sys
+request = json.load(sys.stdin)
+with open('upload.jsonl', 'a') as capture:
+    print(json.dumps(request), file=capture)
+print(json.dumps({'protocol_version': 1, 'request_id': request['request_id'],
+                  'run_id': request['run_id'], 'ok': True, 'payload': {}}))
+"#;
+        let (mut backend, context) = fixture(root.path(), script);
+        let directory = context.snapshot_root.join("project");
+        fs::create_dir_all(&directory).expect("snapshot directory");
+        let mut data = vec![7; CHUNK];
+        data.extend_from_slice(&[17, 23]);
+        fs::write(directory.join("payload.bin"), &data).expect("snapshot payload");
+        fs::write(directory.join("empty"), []).expect("empty snapshot file");
+
+        backend.upload(&context).expect("complete snapshot upload");
+
+        let trace = fs::read_to_string(root.path().join("upload.jsonl")).expect("upload requests");
+        let frames: Vec<Value> = trace
+            .lines()
+            .map(|line| from_str(line).expect("request JSON"))
+            .collect();
+        assert_eq!(frames.len(), 4);
+        assert!(frames.iter().all(|frame| frame["op"] == "prepare"));
+        assert_eq!(frames[0]["action"], "start");
+        let mut entries: Vec<_> = frames[0]["manifest"]
+            .as_array()
+            .expect("snapshot manifest")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().expect("path"),
+                    entry["directory"].as_bool().expect("kind"),
+                )
+            })
+            .collect();
+        entries.sort_unstable();
+        assert_eq!(
+            entries,
+            [
+                ("project", true),
+                ("project/empty", false),
+                ("project/payload.bin", false)
+            ]
+        );
+        assert_eq!(frames[1]["action"], "chunk");
+        assert_eq!(frames[1]["path"], "project/payload.bin");
+        assert_eq!(frames[1]["offset"], 0);
+        assert_eq!(frames[1]["data"], json!(&data[..CHUNK]));
+        assert_eq!(frames[2]["action"], "chunk");
+        assert_eq!(frames[2]["path"], "project/payload.bin");
+        assert_eq!(frames[2]["offset"], CHUNK);
+        assert_eq!(frames[2]["data"], json!([17, 23]));
+        assert_eq!(frames[3]["action"], "seal");
+    }
+
+    #[test]
+    fn test_upload_stops_before_seal_and_retains_intent_when_guest_rejects_chunk() {
+        let root = tempdir().expect("snapshot fixture");
+        let script = r#"import json, sys
+request = json.load(sys.stdin)
+with open('upload-actions', 'a') as capture:
+    print(request['action'], file=capture)
+accepted = request['action'] != 'chunk'
+print(json.dumps({'protocol_version': 1, 'request_id': request['request_id'],
+                  'run_id': request['run_id'], 'ok': accepted, 'payload': {},
+                  'error': None if accepted else 'guest rejected snapshot data'}))
+"#;
+        let (mut backend, context) = fixture(root.path(), script);
+        fs::create_dir(&context.snapshot_root).expect("snapshot directory");
+        fs::write(context.snapshot_root.join("payload"), b"snapshot data").expect("snapshot payload");
+
+        let error = backend.upload(&context).expect_err("guest must reject the chunk");
+
+        assert!(error.to_string().contains("guest rejected snapshot data"));
+        assert_eq!(
+            fs::read_to_string(root.path().join("upload-actions")).expect("upload actions"),
+            "start\nchunk\n"
+        );
+        let session: Value = from_slice(&fs::read(root.path().join("windows-session.json")).expect("durable session"))
+            .expect("session JSON");
+        assert_eq!(session["guest_pending"], true);
+    }
+
+    #[test]
+    fn test_owned_vm_start_records_child_identity_and_uses_dedicated_resources() {
+        let root = tempdir().expect("VM fixture");
+        let (mut backend, context) = fixture(root.path(), "");
+        let mut settings = backend.settings.clone().expect("settings");
+        settings.qemu = root.path().join("fake qemu");
+        fs::write(&settings.qemu, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").expect("fake QEMU");
+        fs::set_permissions(&settings.qemu, fs::Permissions::from_mode(0o700)).expect("executable QEMU");
+
+        backend.start_owned_vm(&settings, &context).expect("start fake QEMU");
+        let mut child = backend.child.take().expect("owned child");
+        let pid = child.id();
+        assert!(child.wait().expect("QEMU exit").success());
+
+        let session: Value = from_slice(&fs::read(root.path().join("windows-session.json")).expect("durable session"))
+            .expect("session JSON");
+        assert_eq!(session["owned_stop_pending"], true);
+        assert_eq!(session["owned"]["pid"], pid);
+        let uuid = session["owned"]["uuid"].as_str().expect("durable VM UUID");
+        let log = fs::read_to_string(root.path().join("windows-qemu.stdout")).expect("QEMU arguments");
+        let args: Vec<_> = log.lines().collect();
+        assert!(args.windows(2).any(|pair| pair == ["-uuid", uuid]));
+        let socket = format!("unix:{},server=on,wait=off", settings.qmp_socket.display());
+        assert!(args.windows(2).any(|pair| pair == ["-qmp", &socket]));
+        let blockdev = args
+            .windows(2)
+            .find(|pair| pair[0] == "-blockdev")
+            .expect("disk arguments")[1];
+        let disk: Value = from_str(blockdev).expect("disk JSON");
+        assert_eq!(disk["file"]["filename"], json!(settings.image));
+    }
+
+    #[test]
+    fn test_owned_vm_spawn_failure_clears_durable_shutdown_intent() {
+        let root = tempdir().expect("VM fixture");
+        let (mut backend, context) = fixture(root.path(), "");
+        let mut settings = backend.settings.clone().expect("settings");
+        settings.qemu = root.path().join("missing qemu");
+
+        let error = backend
+            .start_owned_vm(&settings, &context)
+            .expect_err("QEMU spawn must fail");
+
+        assert!(error.to_string().contains("start owned QEMU/KVM instance"));
+        let session: Value = from_slice(&fs::read(root.path().join("windows-session.json")).expect("durable session"))
+            .expect("session JSON");
+        assert_eq!(session["owned_stop_pending"], false);
+        assert!(session["owned"]["pid"].is_null());
+    }
+
+    #[test]
+    fn test_stale_owned_qmp_cleanup_removes_only_disconnected_socket() {
+        let root = tempdir().expect("QMP fixture");
+        let (mut backend, context) = fixture(root.path(), "");
+        let settings = backend.acquire_vm(&context).expect("QMP ownership lease");
+        let socket = &settings.qmp_socket;
+        let _listener = UnixListener::bind(socket).expect("active QMP socket");
+
+        let error = backend
+            .remove_stale_owned_socket(socket)
+            .expect_err("active socket might belong to another VM");
+        assert!(error.to_string().contains("QMP socket is active"));
+        assert!(socket.exists());
+
+        let stale_socket = socket.with_file_name("stale.qmp");
+        let status = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])",
+            ])
+            .arg(&stale_socket)
+            .status()
+            .expect("create disconnected socket in a subprocess");
+        assert!(status.success());
+        assert!(stale_socket.exists());
+        backend
+            .remove_stale_owned_socket(&stale_socket)
+            .expect("remove stale socket");
+        assert!(!stale_socket.exists());
+        backend
+            .remove_stale_owned_socket(&stale_socket)
+            .expect("missing socket is already clean");
+
+        let non_socket = socket.with_file_name("regular.qmp");
+        fs::write(&non_socket, "keep this file").expect("regular file at QMP path");
+        let error = backend
+            .remove_stale_owned_socket(&non_socket)
+            .expect_err("cleanup must refuse a regular file");
+        assert!(error.to_string().contains("refusing to unlink non-socket"));
+        assert_eq!(
+            fs::read_to_string(non_socket).expect("untouched file"),
+            "keep this file"
+        );
     }
 
     #[test]

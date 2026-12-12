@@ -432,3 +432,63 @@ fn test_retained_sync_deletes_only_old_manifest_inputs_and_keeps_artifacts() {
     let generic = Lease::acquire(&fixture.path().join("leases"), "unrelated").expect("unrelated lease");
     assert!(updated.synchronize(&project, &[], &generic).is_err());
 }
+
+#[test]
+fn test_retained_sync_leaves_inputs_intact_when_new_source_collides_with_retained_file() {
+    let fixture = tempfile::tempdir().expect("retained collision fixture");
+    let project = fixture.path().join("project");
+    fixture_crate(&project, "project", "");
+    let snapshot =
+        Snapshot::create_with_data(&project, &fixture.path().join("snapshot"), &[]).expect("initial snapshot");
+    let retained_input = snapshot.root.join("src/lib.rs");
+    let retained_artifact = snapshot.root.join("generated.txt");
+    fs::write(&retained_artifact, "retained output").expect("existing output");
+    fs::write(project.join("generated.txt"), "new input").expect("new source input");
+    fs::write(project.join("src/lib.rs"), "// changed source").expect("edit source");
+    let lease =
+        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.100.1").expect("reuse tuple lease");
+
+    let error = snapshot
+        .synchronize(&project, &[], &lease)
+        .expect_err("retained artifact collision");
+
+    assert!(format!("{error:#}").contains("new input collides with an unknown retained file: generated.txt"));
+    assert_eq!(
+        fs::read_to_string(retained_input).expect("previous input"),
+        "// project\n"
+    );
+    assert_eq!(
+        fs::read_to_string(retained_artifact).expect("previous output"),
+        "retained output"
+    );
+}
+
+#[test]
+fn test_retained_sync_rejects_an_incompatible_dependency_layout() {
+    let fixture = tempfile::tempdir().expect("retained dependency fixture");
+    let project = fixture.path().join("project");
+    let dependency = fixture.path().join("dependency");
+    fixture_crate(&project, "project", "");
+    let snapshot =
+        Snapshot::create_with_data(&project, &fixture.path().join("snapshot"), &[]).expect("initial snapshot");
+    let original = fs::read(snapshot.root.join("Cargo.toml")).expect("previous manifest");
+    fixture_crate(&dependency, "dependency", "");
+    fixture_crate(
+        &project,
+        "project",
+        "[dependencies]\ndependency = { path = \"../dependency\" }\n",
+    );
+    let lease =
+        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.100.1").expect("reuse tuple lease");
+
+    let error = snapshot
+        .synchronize(&project, &[], &lease)
+        .expect_err("dependency outside the original snapshot layout");
+
+    assert!(format!("{error:#}").contains("dependency layout changed; create a new snapshot"));
+    assert_eq!(
+        fs::read(snapshot.root.join("Cargo.toml")).expect("retained manifest"),
+        original
+    );
+    assert!(!snapshot.root.join("dependency").exists());
+}
