@@ -3,7 +3,7 @@
     "rs-infra-ci": "sha256:2cc68b5ab050769382d7e9af468cb60b2261fb8e387d0ced9974c8d068964271",
     "rs-infra-dependency": "sha256:f3fb18133b20e07de228b7921592bf87e4164313a43aaea118df435d43b94149",
     "rs-infra-style": "sha256:f5ebba934dfcd04bb4b7a3847f27b8a73dcab28afbfe7cb2a9c2e884ebc4564c",
-    "rs-infra-tools": "sha256:b52fdcc1a8382533f3f5f56d0f458fca1e30baa853f6acb394d913ec32972166"
+    "rs-infra-tools": "sha256:169ec09ee4e67e3795dad738e381d982c953069b1672241705d0fcd82fc354ac"
   },
   "files": {
     ".infra/bin/align-ci.sh": {
@@ -42,6 +42,10 @@
       "executable": true,
       "sha256": "2c1edb2b164286560e5cc6bc67ebffab94d8baba6f26ff99bfcac1f044e0b8a4"
     },
+    ".infra/bin/rust-toolchain.sh": {
+      "executable": true,
+      "sha256": "9c81fdd9a57c0d649dfa936a1525527b8bd6331a83e9113d6e11713b1cf7bd25"
+    },
     ".infra/bin/style-analyze.sh": {
       "executable": true,
       "sha256": "4513262dde94ebae330cf2537047918fb82ffd0ca601da330aae830f484529c6"
@@ -56,7 +60,7 @@
     },
     ".infra/bootstrap-check.py": {
       "executable": true,
-      "sha256": "3a7100044b18e00b2d92835c2a874fede98f0c1d909893f1959b2ff9ff0347a9"
+      "sha256": "b36f0e6731ac15ad6fa25f6cc8141f7e5fbd90254cba304339859ba4155bbaa9"
     },
     ".infra/bootstrap.sh": {
       "executable": true,
@@ -140,15 +144,15 @@
     },
     ".infra/tools/defaults.toml": {
       "executable": false,
-      "sha256": "ebf1a95d0a5ed70071987dbaa2413d1f2402f274e0d586a3924d8adbe9f1fb90"
+      "sha256": "2555acf377db7287b405d1986f292a981bd343fdeb374c069610e50904ee6815"
     },
     "update-infra.sh": {
       "executable": true,
-      "sha256": "a7160a147ff272b32b7c80dc2d613783ec1b18cb78f0c81406212ff9d993f2c6"
+      "sha256": "c4092304a6d6605713e3cee947885cce160c77f149152a1d19bfd2122b5fd937"
     }
   },
-  "package_sha256": "8ba703ecc9830136364377fd0bc77d70d1284d92040ea29aecab2aa18326dca8",
+  "package_sha256": "506b4515b6746c2ea5f1a55355bb38f845f6301a24ef187158557313047e70a2",
   "schema": 1,
   "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git",
-  "source_revision": "2cd9bb5e95683b2714304e2cca2025ee99717335"
+  "source_revision": "c534a9548885ad17a3f9b50ea723a70f7590ac3a"
 }

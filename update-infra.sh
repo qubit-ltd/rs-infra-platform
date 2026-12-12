@@ -112,6 +112,8 @@ if [[ "$mode" != dry-run && "$mode" != status ]]; then
     }
     manager_target_dir=${CARGO_TARGET_DIR:-"$work/build/manager"}
     env -u RS_INFRA_SHARED_ROOT -u RS_INFRA_TOOLS_BIN -u RS_INFRA_PROJECT_ROOT -u RS_INFRA_BIN_DIR \
+        -u RUSTC -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTUP_TOOLCHAIN \
+        -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTDOC \
         RS_INFRA_SOURCE_REVISION="$RS_INFRA_SOURCE_REVISION" RS_INFRA_PROJECT_ROOT="$project_root" \
         CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
         --manifest-path "$work/source/Cargo.toml" \

@@ -13,6 +13,10 @@ import sys
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
+    journal = root / ".infra/bootstrap-transaction.json"
+    if journal.is_symlink() or journal.exists():
+        print("infrastructure update interrupted; run ./update-infra.sh to resume", file=sys.stderr)
+        return 1
     snapshot_path = root / ".infra/bootstrap-source.json"
     try:
         snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
