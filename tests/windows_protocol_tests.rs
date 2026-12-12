@@ -9,6 +9,8 @@ use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 
+mod common;
+
 fn request(value: &serde_json::Value) -> serde_json::Value {
     let root = tempfile::tempdir().expect("guest state");
     request_at(&root.path().join("state"), value)
@@ -329,7 +331,11 @@ fn test_host_clean_recovers_actual_guest_prepare_rollback() {
     )
     .expect("fixture manifest");
     fs::write(project.join("src/lib.rs"), "").expect("fixture source");
-    fs::write(project.join(".infra/tools/defaults.toml"), "build_toolchain='1.94.0'\n").expect("shared toolchain");
+    fs::write(
+        project.join(".infra/tools/defaults.toml"),
+        format!("build_toolchain={:?}\n", crate::common::build_toolchain()),
+    )
+    .expect("shared toolchain");
     fs::write(project.join(".infra/platform/platform.toml"), "version=1\n[[suites]]\nid='fixture'\nplatforms=['linux']\ntimeout_seconds=10\nminimum_tests=0\n[[suites.commands]]\nkind='check'\nargv=['/bin/true']\ncwd='.'\n").expect("fixture suite");
     let machine = root.path().join("machine.toml");
     fs::write(
@@ -404,7 +410,7 @@ fn test_host_clean_recovers_actual_guest_prepare_rollback() {
     let image = root.path().join("image.qcow2");
     fs::write(&image, "fixture image").expect("image");
     fs::write(&machine, toml::to_string(&serde_json::json!({"storage":{"root":store},"windows":{"qemu":"/bin/true","image":image,"qmp_socket":socket,"ssh_alias":"fixture","guest_root":"C:\\fixture","ssh":ssh,"startup_timeout_seconds":1}})).expect("Windows machine TOML")).expect("Windows config");
-    fs::write(entry.join("windows-session.json"), serde_json::to_vec(&serde_json::json!({"context":{"run_id":run_id,"host_run_dir":store.join("runs").join(run_id),"snapshot_root":store.join("runs").join(run_id).join("snapshot"),"project_relative":".","report_dir":entry,"toolchain":"1.94.0","cleanup":"enabled"},"token":start["lease_token"],"image":image,"qmp_socket":socket,"ssh_alias":"fixture","guest_pending":true,"owned_stop_pending":false,"owned":null})).expect("Windows session JSON")).expect("pending Windows session");
+    fs::write(entry.join("windows-session.json"), serde_json::to_vec(&serde_json::json!({"context":{"run_id":run_id,"host_run_dir":store.join("runs").join(run_id),"snapshot_root":store.join("runs").join(run_id).join("snapshot"),"project_relative":".","report_dir":entry,"toolchain":crate::common::build_toolchain(),"cleanup":"enabled"},"token":start["lease_token"],"image":image,"qmp_socket":socket,"ssh_alias":"fixture","guest_pending":true,"owned_stop_pending":false,"owned":null})).expect("Windows session JSON")).expect("pending Windows session");
     let cleaned = Command::new(binary)
         .arg("--project")
         .arg(&project)

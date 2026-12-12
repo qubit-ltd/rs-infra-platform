@@ -9,6 +9,8 @@
 
 use std::process::Command;
 
+mod common;
+
 #[test]
 fn test_runner_requires_private_context() {
     let output = Command::new(env!("CARGO_BIN_EXE_rs-infra-platform"))
@@ -474,20 +476,19 @@ import sys,os,shutil
 shutil.copyfile(os.environ['FIXTURE_HELPER'],sys.argv[sys.argv.index('-o')+1])
 "#,
         );
-        executable(
-            &bin.join("cargo"),
-            r#"#!/usr/bin/env python3
+        let cargo_script = r#"#!/usr/bin/env python3
 import sys,os,tomllib,subprocess
 args=sys.argv[1:]
-if args==['--version']: print('cargo 1.100.1 (fixture)'); sys.exit(0)
+if args==['--version']: print('cargo TOOLCHAIN_VERSION (fixture)'); sys.exit(0)
 assert args[args.index('--target')+1]=='x86_64-linux-android'
 assert os.environ['CC_x86_64_linux_android'].endswith('x86_64-linux-android35-clang')
 config=tomllib.loads(args[args.index('--config')+1])
 runner=config['target']['x86_64-linux-android']['runner']
 script="printf 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n'"
 sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
-"#,
-        );
+"#
+        .replace("TOOLCHAIN_VERSION", &crate::common::build_toolchain());
+        executable(&bin.join("cargo"), &cargo_script);
         let project = root.join("project");
         for name in ["src", ".infra/tools", ".infra/platform"] {
             fs::create_dir_all(project.join(name)).expect("project directories");
@@ -500,7 +501,7 @@ sys.exit(subprocess.call(runner+['/bin/sh','-c',script]))
         fs::write(project.join("src/lib.rs"), "").expect("source");
         fs::write(
             project.join(".infra/tools/defaults.toml"),
-            "build_toolchain=\"1.94.0\"\n",
+            format!("build_toolchain={:?}\n", crate::common::build_toolchain()),
         )
         .expect("toolchain");
         fs::write(project.join(".infra/platform/platform.toml"), "version=1\n[[suites]]\nid=\"android\"\nplatforms=[\"android\"]\nminimum_tests=1\ntimeout_seconds=30\n[[suites.commands]]\nkind=\"test\"\nargv=[\"cargo\",\"test\",\"--lib\"]\ncwd=\".\"\n").expect("suite");

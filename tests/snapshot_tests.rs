@@ -5,6 +5,8 @@
 //
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
+#[path = "common/mod.rs"]
+mod common;
 #[path = "internal/storage_fixture.rs"]
 mod storage_fixture;
 

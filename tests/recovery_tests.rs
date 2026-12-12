@@ -24,6 +24,8 @@ use sha2::Digest;
 use sha2::Sha256;
 use tempfile::TempDir;
 
+mod common;
+
 const FAULT_SOURCE: &str = r#"
 #[test]
 fn fault_fixture() {
@@ -68,7 +70,7 @@ fn fixture(timeout: u64) -> TempDir {
     fs::write(project.join("src/lib.rs"), FAULT_SOURCE).expect("fault test source");
     fs::write(
         project.join(".infra/tools/defaults.toml"),
-        "build_toolchain = \"1.94.0\"\n",
+        format!("build_toolchain = {:?}\n", common::build_toolchain()),
     )
     .expect("toolchain");
     fs::write(project.join(".infra/platform/platform.toml"), format!("version = 1\n[[suites]]\nid = \"fault\"\nplatforms = [\"{}\"]\ntimeout_seconds = {timeout}\nminimum_tests = 1\n[[suites.commands]]\nkind = \"test\"\nargv = [\"cargo\", \"test\", \"--offline\"]\ncwd = \".\"\n", std::env::consts::OS)).expect("suite");

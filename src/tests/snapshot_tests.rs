@@ -123,8 +123,13 @@ fn test_retained_sync_rejects_unsafe_new_links_before_changing_old_snapshot() {
     let external = fixture.path().join("external-data");
     fs::write(&external, "external bytes").expect("external data");
     symlink(&external, project.join("unsafe-link")).expect("new unsafe input");
-    let lease =
-        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.94.0").expect("reuse tuple lease");
+    let lease = Lease::for_reuse(
+        &fixture.path().join("leases"),
+        &project,
+        "native",
+        &super::build_toolchain(),
+    )
+    .expect("reuse tuple lease");
     let error = snapshot
         .synchronize(&project, &[], &lease)
         .expect_err("unsafe link must fail before synchronization mutates the retained tree");
@@ -205,8 +210,13 @@ fn test_retained_sync_maps_new_internal_absolute_link_without_writing_original()
     let snapshot =
         Snapshot::create_with_data(&project, &fixture.path().join("snapshot"), &[]).expect("initial snapshot");
     symlink(&original, project.join("absolute-link")).expect("new internal absolute link");
-    let lease =
-        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.94.0").expect("reuse tuple lease");
+    let lease = Lease::for_reuse(
+        &fixture.path().join("leases"),
+        &project,
+        "native",
+        &super::build_toolchain(),
+    )
+    .expect("reuse tuple lease");
     let updated = snapshot
         .synchronize(&project, &[], &lease)
         .expect("incremental relocated link");
@@ -411,8 +421,13 @@ fn test_retained_sync_deletes_only_old_manifest_inputs_and_keeps_artifacts() {
     fs::write(snapshot.root.join("unknown.txt"), "external file").expect("unknown file");
     fs::remove_file(project.join("removed.txt")).expect("remove disposable fixture input");
     fs::write(project.join("fresh.txt"), "new input").expect("fresh input");
-    let lease = Lease::for_reuse(&fixture.path().join("leases"), &project, "native-linux", "1.94.0")
-        .expect("reuse tuple lease");
+    let lease = Lease::for_reuse(
+        &fixture.path().join("leases"),
+        &project,
+        "native-linux",
+        &super::build_toolchain(),
+    )
+    .expect("reuse tuple lease");
     let updated = snapshot
         .synchronize(&project, &[], &lease)
         .expect("incremental synchronization");
@@ -445,8 +460,13 @@ fn test_retained_sync_leaves_inputs_intact_when_new_source_collides_with_retaine
     fs::write(&retained_artifact, "retained output").expect("existing output");
     fs::write(project.join("generated.txt"), "new input").expect("new source input");
     fs::write(project.join("src/lib.rs"), "// changed source").expect("edit source");
-    let lease =
-        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.100.1").expect("reuse tuple lease");
+    let lease = Lease::for_reuse(
+        &fixture.path().join("leases"),
+        &project,
+        "native",
+        &super::build_toolchain(),
+    )
+    .expect("reuse tuple lease");
 
     let error = snapshot
         .synchronize(&project, &[], &lease)
@@ -478,8 +498,13 @@ fn test_retained_sync_rejects_an_incompatible_dependency_layout() {
         "project",
         "[dependencies]\ndependency = { path = \"../dependency\" }\n",
     );
-    let lease =
-        Lease::for_reuse(&fixture.path().join("leases"), &project, "native", "1.100.1").expect("reuse tuple lease");
+    let lease = Lease::for_reuse(
+        &fixture.path().join("leases"),
+        &project,
+        "native",
+        &super::build_toolchain(),
+    )
+    .expect("reuse tuple lease");
 
     let error = snapshot
         .synchronize(&project, &[], &lease)

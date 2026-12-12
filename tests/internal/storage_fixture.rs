@@ -14,6 +14,8 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::common;
+
 pub struct Fixture {
     pub root: TempDir,
     pub project: PathBuf,
@@ -36,7 +38,7 @@ impl Fixture {
         fs::write(project.join("src/lib.rs"), "pub fn value() -> u8 { 42 }\n").expect("source");
         fs::write(
             project.join(".infra/tools/defaults.toml"),
-            "build_toolchain = \"1.94.0\"\n",
+            format!("build_toolchain = {:?}\n", common::build_toolchain()),
         )
         .expect("shared toolchain");
         let platform = if native {

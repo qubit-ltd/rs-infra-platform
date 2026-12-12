@@ -13,6 +13,8 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
+mod common;
+
 fn fixture(source: &str, commands: &str) -> TempDir {
     let fixture = tempfile::tempdir().expect("native fixture");
     let project = fixture.path().join("project");
@@ -27,7 +29,7 @@ fn fixture(source: &str, commands: &str) -> TempDir {
     fs::write(project.join("src/lib.rs"), source).expect("source");
     fs::write(
         project.join(".infra/tools/defaults.toml"),
-        "build_toolchain = \"1.94.0\"\n",
+        format!("build_toolchain = {:?}\n", common::build_toolchain()),
     )
     .expect("shared toolchain");
     fs::write(project.join(".infra/platform/platform.toml"), format!("version = 1\n[[suites]]\nid = \"native\"\nplatforms = [\"{}\"]\ntimeout_seconds = 60\nminimum_tests = 1\n{commands}", std::env::consts::OS)).expect("suite");

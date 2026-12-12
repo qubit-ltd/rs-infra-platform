@@ -13,6 +13,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+mod common;
+
 fn run_platform(platform: &str) {
     let fixture = tempfile::tempdir().expect("E2E workspace");
     let project = fixture.path().join("project");
@@ -22,7 +24,10 @@ fn run_platform(platform: &str) {
     fs::create_dir_all(project.join(".infra/tools")).expect("toolchain directory");
     fs::write(
         project.join("Cargo.toml"),
-        "[package]\nname = \"platform-e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.94\"\n[workspace]\n",
+        format!(
+            "[package]\nname = \"platform-e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = {:?}\n[workspace]\n",
+            common::build_toolchain()
+        ),
     )
     .expect("test manifest");
     fs::write(project.join("assets/payload.txt"), "current-workspace").expect("runtime test data");
@@ -43,7 +48,7 @@ fn test_actual_platform_filesystem() {
     fs::write(project.join("src/lib.rs"), source).expect("current uncommitted source");
     fs::write(
         project.join(".infra/tools/defaults.toml"),
-        "build_toolchain = \"1.94.0\"\n",
+        format!("build_toolchain = {:?}\n", common::build_toolchain()),
     )
     .expect("shared toolchain");
     // Build the TOML through serde to preserve Windows and spaced path
@@ -70,8 +75,9 @@ fn test_actual_platform_filesystem() {
         toml::to_string(&suite_toml).expect("serialize suite"),
     )
     .expect("write suite");
+    let toolchain = format!("+{}", common::build_toolchain());
     let locked = Command::new("cargo")
-        .args(["+1.94.0", "generate-lockfile", "--offline"])
+        .args([toolchain.as_str(), "generate-lockfile", "--offline"])
         .current_dir(&project)
         .output()
         .expect("generate fixture lockfile");
