@@ -9,7 +9,7 @@
 在本工具源码目录构建并安装：
 
 ```bash
-cargo +1.94.0 install --path . --locked
+cargo +1.100.1 install --path . --locked
 rs-infra-platform --help
 ```
 
@@ -42,9 +42,9 @@ Cargo 依赖使用 `../rs-redact` 等相对路径时，快照保留兄弟目录�
 更新后的本地 `rs-infra-ci` 可以直接调用 PATH 中的平台工具，无须先发布远端仓库：
 
 ```bash
-cargo +1.94.0 install --path /path/to/rs-infra-platform --locked
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform plan
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
+cargo +1.100.1 install --path /path/to/rs-infra-platform --locked
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform plan
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
 ```
 
 路径应指向本次更新后的源码 checkout。项目 `.infra/ci/ci.toml` 的 `tasks` 数组需要包含 `"platform"`，同时具有自己的 `.infra/platform/platform.toml`；加入任务时保留已有任务。本次本地 `rs-local-files` 接入已提供这些配置。`--project`、`--only` 都是编排器顶层参数，放在 `plan` 或 `check` 前。Plan 显示选中的 platform 任务；check 调用 `rs-infra-platform --project PROJECT check`。需要查看具体环境计划、筛选 suite 或指定 `--require` 时直接使用平台 CLI。
@@ -160,7 +160,7 @@ sdkmanager --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'ndk;27.3.1375
 
 ```bash
 avdmanager create avd --name rs-infra-api35-x86_64 --package 'system-images;android-35;default;x86_64'
-rustup target add --toolchain 1.94.0 x86_64-linux-android
+rustup target add --toolchain 1.100.1 x86_64-linux-android
 emulator -accel-check
 ```
 
@@ -277,12 +277,12 @@ rs-infra-platform clean --stale
 ```bash
 export RS_INFRA_PLATFORM_E2E_CONFIG=/absolute/path/to/prepared-machine.toml
 # Linux 宿主：
-cargo +1.94.0 test --test platform_e2e_tests linux_native -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests linux_native -- --ignored --exact
 # macOS 宿主：
-cargo +1.94.0 test --test platform_e2e_tests macos_native -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests macos_native -- --ignored --exact
 # 已准备好的受支持宿主：
-cargo +1.94.0 test --test platform_e2e_tests windows_vm -- --ignored --exact
-cargo +1.94.0 test --test platform_e2e_tests android_emulator -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests windows_vm -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests android_emulator -- --ignored --exact
 ```
 
 `RS_INFRA_PLATFORM_E2E_CONFIG` 为验收测试选择已准备好的本机文件；未设置时，本机测试采用内置默认配置，客体测试读取默认本机文件。`--ignored --exact` 明确启用对应测试。这些测试会创建本 crate 自己的临时执行器 fixture，执行真实文件操作并检查报告与清理，不是其他项目的下游 suite。

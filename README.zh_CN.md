@@ -10,10 +10,10 @@
 
 ## 安装
 
-先准备 Rust 1.94.0、Git 及宿主平台的构建依赖，在本工具源码目录执行：
+先准备 Rust 1.100.1、Git 及宿主平台的构建依赖，在本工具源码目录执行：
 
 ```bash
-cargo +1.94.0 install --path . --locked
+cargo +1.100.1 install --path . --locked
 rs-infra-platform --help
 ```
 
@@ -24,7 +24,7 @@ rs-infra-platform --help
 假设你刚改过文件系统测试，需要直接验证这些尚未提交的文件。在待测 Rust 项目的 `.infra/tools/defaults.toml` 中声明共享构建工具链；已有受管理文件时保留现有配置：
 
 ```toml
-build_toolchain = "1.94.0"
+build_toolchain = "1.100.1"
 ```
 
 再创建 `.infra/platform/platform.toml`：
@@ -72,8 +72,8 @@ rs-infra-platform check --platform linux --suite native-tests --require linux
 若要由 CI 编排器调用平台检查，在 `.infra/ci/ci.toml` 原有的 `tasks` 数组中加入 `"platform"`。也可以继续使用本地源码开发方式，先把平台工具安装到 PATH，再运行编排器：
 
 ```bash
-cargo +1.94.0 install --path /path/to/rs-infra-platform --locked
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
+cargo +1.100.1 install --path /path/to/rs-infra-platform --locked
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
 ```
 
 `--project` 和 `--only` 放在 `check` 前。此命令仅执行已配置的 platform 任务；需要筛选 suite 或指定 `--require` 时直接调用平台 CLI。包装脚本将清理交给平台工具，保留 `--no-cleanup` 的语义。本地二进制覆盖方式见[本地 CI 编排接入](doc/setup.zh_CN.md#接入本地-ci-编排器)。
@@ -115,7 +115,7 @@ rs-infra-platform clean --stale
 - [安装与操作指南](doc/setup.zh_CN.md) / [Setup and operations](doc/setup.md)
 - [English README](README.md)
 - 命令参考：`rs-infra-platform <command> --help`
-- 本地 API 文档：`cargo +1.94.0 doc --no-deps`
+- 本地 API 文档：`cargo +1.100.1 doc --no-deps`
 
 新的 `.infra/platform/platform.toml` 独立于旧 `rs-infra-verify` 的 `.infra/ci/platform.toml` 和 `.rs-ci-platform.toml`，不改变旧格式的含义。
 
@@ -125,9 +125,9 @@ rs-infra-platform clean --stale
 
 ```bash
 cargo +nightly-2026-06-05 fmt --all -- --check --config-path .infra/style/rustfmt.toml
-cargo +1.94.0 check --locked --all-targets --all-features
-cargo +1.94.0 test --locked --all-targets --all-features
-cargo +1.94.0 test --locked --doc --all-features
+cargo +1.100.1 check --locked --all-targets --all-features
+cargo +1.100.1 test --locked --all-targets --all-features
+cargo +1.100.1 test --locked --doc --all-features
 ```
 
 CI 工作流从当前源码构建工具，在 Linux、Windows、macOS 上只验证本 crate。小型 fixture crate 用于测试执行器自身。默认测试不启动真实 VM 或模拟器；实机验收需要[显式执行](doc/setup.zh_CN.md#真实环境验收)，本文不宣称已有远端 CI 成功结果。

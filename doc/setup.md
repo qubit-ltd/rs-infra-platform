@@ -9,7 +9,7 @@ This guide applies to `qubit-infra-platform` 0.1.0, distributed as source throug
 Build and install this tool from its source root:
 
 ```bash
-cargo +1.94.0 install --path . --locked
+cargo +1.100.1 install --path . --locked
 rs-infra-platform --help
 ```
 
@@ -42,9 +42,9 @@ Guest transport can impose stricter limits than snapshot creation. Windows trans
 The updated local `rs-infra-ci` can call this tool directly from PATH. Publication is unnecessary for this source workflow:
 
 ```bash
-cargo +1.94.0 install --path /path/to/rs-infra-platform --locked
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform plan
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
+cargo +1.100.1 install --path /path/to/rs-infra-platform --locked
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform plan
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
 ```
 
 Use your updated source checkout paths. The project needs `"platform"` in its `.infra/ci/ci.toml` `tasks` array and its own `.infra/platform/platform.toml`; preserve its other tasks. The local `rs-local-files` integration already supplies these. Both `--project` and `--only` are coordinator-level options placed before `plan` or `check`. Plan shows the selected platform task; check invokes `rs-infra-platform --project PROJECT check`. The platform CLI supplies detailed environment planning, suite selection, and `--require` when needed.
@@ -160,7 +160,7 @@ Create a dedicated AVD and install the matching Rust target:
 
 ```bash
 avdmanager create avd --name rs-infra-api35-x86_64 --package 'system-images;android-35;default;x86_64'
-rustup target add --toolchain 1.94.0 x86_64-linux-android
+rustup target add --toolchain 1.100.1 x86_64-linux-android
 emulator -accel-check
 ```
 
@@ -277,12 +277,12 @@ Real tests are ignored by default and need an explicit invocation on a prepared 
 ```bash
 export RS_INFRA_PLATFORM_E2E_CONFIG=/absolute/path/to/prepared-machine.toml
 # On a Linux host:
-cargo +1.94.0 test --test platform_e2e_tests linux_native -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests linux_native -- --ignored --exact
 # On a macOS host:
-cargo +1.94.0 test --test platform_e2e_tests macos_native -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests macos_native -- --ignored --exact
 # On a supported, prepared host:
-cargo +1.94.0 test --test platform_e2e_tests windows_vm -- --ignored --exact
-cargo +1.94.0 test --test platform_e2e_tests android_emulator -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests windows_vm -- --ignored --exact
+cargo +1.100.1 test --test platform_e2e_tests android_emulator -- --ignored --exact
 ```
 
 `RS_INFRA_PLATFORM_E2E_CONFIG` selects an already prepared machine file for these acceptance tests. Without it, native tests use built-in native defaults; guest tests read the default machine file. The explicit `--ignored --exact` invocation opts into execution. Tests create this crate's own temporary executor fixture, exercise real file operations, and inspect reports and cleanup; they do not run another project's downstream suite.

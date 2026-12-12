@@ -10,10 +10,10 @@ The source is distributed through [GitHub](https://github.com/qubit-ltd/rs-infra
 
 ## Installation
 
-Install Rust 1.94.0, Git, and the build prerequisites for your host. From this tool's source directory:
+Install Rust 1.100.1, Git, and the build prerequisites for your host. From this tool's source directory:
 
 ```bash
-cargo +1.94.0 install --path . --locked
+cargo +1.100.1 install --path . --locked
 rs-infra-platform --help
 ```
 
@@ -24,7 +24,7 @@ Guest environments require separate preparation. `setup` prints guidance; `check
 Suppose you have changed a filesystem test and need to run those exact files locally. In the Rust project being tested, put its shared build toolchain in `.infra/tools/defaults.toml` (retain an existing managed file):
 
 ```toml
-build_toolchain = "1.94.0"
+build_toolchain = "1.100.1"
 ```
 
 Declare `.infra/platform/platform.toml`:
@@ -72,8 +72,8 @@ The wrapper resolves and builds tools from their GitHub `main` revisions as need
 To include platform checks in CI orchestration, add `"platform"` to the existing `tasks` array in `.infra/ci/ci.toml`. Local source development is also supported; install this tool into PATH, then run the coordinator:
 
 ```bash
-cargo +1.94.0 install --path /path/to/rs-infra-platform --locked
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
+cargo +1.100.1 install --path /path/to/rs-infra-platform --locked
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-ci/Cargo.toml -- --project /path/to/rs-local-files --only platform check
 ```
 
 `--project` and `--only` precede `check`. This runs only the configured platform task; use the platform CLI directly for suite filters or `--require`. The infrastructure wrapper lets the platform tool own cleanup, including `--no-cleanup`. See [local infrastructure integration](doc/setup.md#use-the-local-ci-orchestrator) for wrapper overrides.
@@ -115,7 +115,7 @@ Deleting guest files does not guarantee the host's VM image shrinks. Guest free-
 - [Setup and operations](doc/setup.md) / [安装与操作指南](doc/setup.zh_CN.md)
 - [中文 README](README.zh_CN.md)
 - CLI reference: `rs-infra-platform <command> --help`
-- Local API documentation: `cargo +1.94.0 doc --no-deps`
+- Local API documentation: `cargo +1.100.1 doc --no-deps`
 
 The new `.infra/platform/platform.toml` is independent of the older `rs-infra-verify` `.infra/ci/platform.toml` and `.rs-ci-platform.toml` formats.
 
@@ -125,9 +125,9 @@ Install the pinned nightly toolchain's rustfmt component for the formatting chec
 
 ```bash
 cargo +nightly-2026-06-05 fmt --all -- --check --config-path .infra/style/rustfmt.toml
-cargo +1.94.0 check --locked --all-targets --all-features
-cargo +1.94.0 test --locked --all-targets --all-features
-cargo +1.94.0 test --locked --doc --all-features
+cargo +1.100.1 check --locked --all-targets --all-features
+cargo +1.100.1 test --locked --all-targets --all-features
+cargo +1.100.1 test --locked --doc --all-features
 ```
 
 The CI workflow builds this source and tests this crate on Linux, Windows, and macOS. Its small fixture crates test the executor itself. Default tests do not start real VMs or emulators. Real environment acceptance is an explicit operation described in the [guide](doc/setup.md#real-environment-acceptance); no hosted CI result is claimed here.
