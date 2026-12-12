@@ -3,7 +3,7 @@
     "rs-infra-ci": "sha256:2cc68b5ab050769382d7e9af468cb60b2261fb8e387d0ced9974c8d068964271",
     "rs-infra-dependency": "sha256:f3fb18133b20e07de228b7921592bf87e4164313a43aaea118df435d43b94149",
     "rs-infra-style": "sha256:f5ebba934dfcd04bb4b7a3847f27b8a73dcab28afbfe7cb2a9c2e884ebc4564c",
-    "rs-infra-tools": "sha256:169ec09ee4e67e3795dad738e381d982c953069b1672241705d0fcd82fc354ac"
+    "rs-infra-tools": "sha256:c7736a1d4632f68ff19aff4a743a370cc498f31573139a70eaeb25ada234bb77"
   },
   "files": {
     ".infra/bin/align-ci.sh": {
@@ -64,7 +64,7 @@
     },
     ".infra/bootstrap.sh": {
       "executable": true,
-      "sha256": "5d877a00aac5ea63a2ef24b5efacd407da47cc542ea8cfb1be11fd9109568c06"
+      "sha256": "78f9284a0a0853cb0da48e1d783dd92ba2cf828871f880d64bd88156be3d7cf6"
     },
     ".infra/ci/cargo-matrix.json": {
       "executable": false,
@@ -144,15 +144,15 @@
     },
     ".infra/tools/defaults.toml": {
       "executable": false,
-      "sha256": "2555acf377db7287b405d1986f292a981bd343fdeb374c069610e50904ee6815"
+      "sha256": "4efbcac8b742e2023f5209b2eaa1af6e72f764632379a87708bcc3ac164e4d73"
     },
     "update-infra.sh": {
       "executable": true,
-      "sha256": "c4092304a6d6605713e3cee947885cce160c77f149152a1d19bfd2122b5fd937"
+      "sha256": "1a91a61d35bbb64bb940a72c32a2139835430a8432de0b623f5ccf1ebe08f30f"
     }
   },
-  "package_sha256": "506b4515b6746c2ea5f1a55355bb38f845f6301a24ef187158557313047e70a2",
+  "package_sha256": "9c8f506bb64af29d49ef377c22e330a64f07dcf40f91226002692950cbce24f0",
   "schema": 1,
   "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git",
-  "source_revision": "c534a9548885ad17a3f9b50ea723a70f7590ac3a"
+  "source_revision": "unknown"
 }

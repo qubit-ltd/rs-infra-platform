@@ -111,9 +111,14 @@ if [[ "$mode" != dry-run && "$mode" != status ]]; then
         exit 2
     }
     manager_target_dir=${CARGO_TARGET_DIR:-"$work/build/manager"}
+    manager_toolchain_env=()
+    if [[ -f "$work/source/rust-toolchain.toml" ]]; then
+        manager_toolchain=$(cd "$work/source" && env -u RUSTUP_TOOLCHAIN rustup show active-toolchain)
+        manager_toolchain_env+=(-u CARGO_BUILD_RUSTC "RUSTUP_TOOLCHAIN=${manager_toolchain%% *}")
+    fi
     env -u RS_INFRA_SHARED_ROOT -u RS_INFRA_TOOLS_BIN -u RS_INFRA_PROJECT_ROOT -u RS_INFRA_BIN_DIR \
         -u RUSTC -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTUP_TOOLCHAIN \
-        -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTDOC \
+        -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTDOC "${manager_toolchain_env[@]}" \
         RS_INFRA_SOURCE_REVISION="$RS_INFRA_SOURCE_REVISION" RS_INFRA_PROJECT_ROOT="$project_root" \
         CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
         --manifest-path "$work/source/Cargo.toml" \
