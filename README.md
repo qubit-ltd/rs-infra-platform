@@ -124,7 +124,7 @@ The new `.infra/platform/platform.toml` is independent of the older `rs-infra-ve
 Install the pinned nightly toolchain's rustfmt component for the formatting check. Use the shared configuration in both local checks and CI:
 
 ```bash
-cargo +nightly-2026-06-05 fmt --all -- --check --config-path .infra/style/rustfmt.toml
+cargo +nightly-2026-12-12 fmt --all -- --check --config-path .infra/style/rustfmt.toml
 cargo +1.100.1 check --locked --all-targets --all-features
 cargo +1.100.1 test --locked --all-targets --all-features
 cargo +1.100.1 test --locked --doc --all-features

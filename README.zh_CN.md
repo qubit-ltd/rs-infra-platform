@@ -124,7 +124,7 @@ rs-infra-platform clean --stale
 格式检查需要安装固定 nightly 工具链的 rustfmt 组件。本地与 CI 均显式使用共享配置：
 
 ```bash
-cargo +nightly-2026-06-05 fmt --all -- --check --config-path .infra/style/rustfmt.toml
+cargo +nightly-2026-12-12 fmt --all -- --check --config-path .infra/style/rustfmt.toml
 cargo +1.100.1 check --locked --all-targets --all-features
 cargo +1.100.1 test --locked --all-targets --all-features
 cargo +1.100.1 test --locked --doc --all-features
