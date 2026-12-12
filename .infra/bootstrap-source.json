@@ -154,5 +154,5 @@
   "package_sha256": "9c8f506bb64af29d49ef377c22e330a64f07dcf40f91226002692950cbce24f0",
   "schema": 1,
   "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git",
-  "source_revision": "2637ef7b744b9570d7183681411929cc34ba671c"
+  "source_revision": "d950c59f8508108edd99d0b4ba9f6f603f2b4a0f"
 }

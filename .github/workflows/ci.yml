@@ -25,7 +25,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Install stable toolchain
         shell: bash
-        run: ./.infra/bin/rust-toolchain.sh install
+        run: |
+          rustup set profile minimal
+          # The Cargo proxy installs the toolchain pinned in rust-toolchain.toml.
+          cargo --version
       - name: Use canonical temporary directory on macOS
         if: runner.os == 'macOS'
         run: echo "TMPDIR=$(python3 -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')" >> "$GITHUB_ENV"
