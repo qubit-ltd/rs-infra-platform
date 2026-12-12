@@ -1,4 +1,5 @@
 {
+  "continuous_mode": true,
   "threshold_exempt_files": {
     "qubit-infra-platform": ["src/guest.rs"]
   },
